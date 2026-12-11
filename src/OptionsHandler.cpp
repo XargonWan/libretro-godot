@@ -1,4 +1,5 @@
 #include "OptionsHandler.hpp"
+#include "Utf8Path.hpp"
 
 #include <fstream>
 #include <filesystem>
@@ -24,8 +25,8 @@ std::string OptionsHandler::ResolvePersistencePath() const
     if (!wrapper || !wrapper->m_core)
         return {};
 
-    return (std::filesystem::path(wrapper->GetRootDirectory()) / "core_options"
-        / (wrapper->m_core->GetName() + ".opt")).string();
+    return Xenu::PathToUtf8(Xenu::PathFromUtf8(wrapper->GetRootDirectory()) / "core_options"
+        / Xenu::PathFromUtf8(wrapper->m_core->GetName() + ".opt"));
 }
 
 bool OptionsHandler::GetCoreOptionsVersion(uint32_t* version)
@@ -187,7 +188,72 @@ bool OptionsHandler::SetCoreOptions(const retro_core_options_intl* options_intl)
 {
     if (!options_intl)
         return SetCoreOptions(static_cast<const retro_core_option_definition*>(nullptr));
-    return SetCoreOptions(options_intl->local ? options_intl->local : options_intl->us);
+    if (!options_intl->us)
+        return SetCoreOptions(options_intl->local);
+    // English first, then the translation over it: `local` alone dropped every
+    // option a partial translation leaves out.
+    const bool ok = SetCoreOptions(options_intl->us);
+    OverlayLocal(options_intl->local);
+    return ok;
+}
+
+namespace
+{
+void OverlayValues(std::vector<OptionValue>& values, const retro_core_option_value* local_values)
+{
+    for (auto local = local_values; local && local->value; ++local)
+    {
+        if (!local->label)
+            continue;
+        for (OptionValue& value : values)
+            if (value.value == local->value)
+                value.label = local->label;
+    }
+}
+
+void OverlayString(std::string& target, const char* local)
+{
+    if (local && *local)
+        target = local;
+}
+}
+
+void OptionsHandler::OverlayLocal(const retro_core_option_definition* local)
+{
+    for (auto definition = local; definition && definition->key; ++definition)
+    {
+        auto it = m_definitions.find(definition->key);
+        if (it == m_definitions.end())
+            continue;
+        OverlayString(it->second.desc, definition->desc);
+        OverlayString(it->second.info, definition->info);
+        OverlayValues(it->second.values, definition->values);
+    }
+}
+
+void OptionsHandler::OverlayLocal(const retro_core_options_v2* local)
+{
+    if (!local)
+        return;
+    for (auto category = local->categories; category && category->key; ++category)
+    {
+        auto it = m_categories.find(category->key);
+        if (it == m_categories.end())
+            continue;
+        OverlayString(it->second.desc, category->desc);
+        OverlayString(it->second.info, category->info);
+    }
+    for (auto definition = local->definitions; definition && definition->key; ++definition)
+    {
+        auto it = m_definitions.find(definition->key);
+        if (it == m_definitions.end())
+            continue;
+        OverlayString(it->second.desc, definition->desc);
+        OverlayString(it->second.desc_categorized, definition->desc_categorized);
+        OverlayString(it->second.info, definition->info);
+        OverlayString(it->second.info_categorized, definition->info_categorized);
+        OverlayValues(it->second.values, definition->values);
+    }
 }
 
 bool OptionsHandler::SetCoreOptionsV2(const retro_core_options_v2* options)
@@ -247,7 +313,11 @@ bool OptionsHandler::SetCoreOptionsV2Intl(const retro_core_options_v2_intl* opti
 {
     if (!options)
         return SetCoreOptionsV2(nullptr);
-    return SetCoreOptionsV2(options->local ? options->local : options->us);
+    if (!options->us)
+        return SetCoreOptionsV2(options->local);
+    const bool ok = SetCoreOptionsV2(options->us);
+    OverlayLocal(options->local);
+    return ok;
 }
 
 bool OptionsHandler::SetCoreOptionsUpdateDisplayCallback(const retro_core_options_update_display_callback* update_display_callback)
@@ -307,7 +377,7 @@ void OptionsHandler::SerializeToFile()
         LogError("SerializeToFile: no options persistence path");
         return;
     }
-    std::filesystem::path file_path(resolved_path);
+    const std::filesystem::path file_path = Xenu::PathFromUtf8(resolved_path);
     
     if (!std::filesystem::is_regular_file(file_path))
     {
@@ -326,7 +396,7 @@ void OptionsHandler::SerializeToFile()
     std::ofstream file(file_path, std::ofstream::trunc);
     if (!file.is_open())
     {
-        LogError("Failed to open options file for writing: " + file_path.string());
+        LogError("Failed to open options file for writing: " + Xenu::PathToUtf8(file_path));
         return;
     }
 
@@ -334,9 +404,9 @@ void OptionsHandler::SerializeToFile()
         file << key << " = \"" << value << "\"\n";
     file.close();
     if (!file)
-        LogError("Options: short write to " + file_path.string());
+        LogError("Options: short write to " + Xenu::PathToUtf8(file_path));
     else
-        Log("Options: wrote " + std::to_string(m_variables.size()) + " key(s) to " + file_path.string());
+        Log("Options: wrote " + std::to_string(m_variables.size()) + " key(s) to " + Xenu::PathToUtf8(file_path));
 }
 
 void OptionsHandler::DeserializeFromFile()
@@ -347,11 +417,11 @@ void OptionsHandler::DeserializeFromFile()
         LogError("DeserializeFromFile: no options persistence path");
         return;
     }
-    std::filesystem::path file_path(resolved_path);
+    const std::filesystem::path file_path = Xenu::PathFromUtf8(resolved_path);
 
     if (!std::filesystem::is_regular_file(file_path))
     {
-        Log("Options: no file at " + file_path.string() + ", core defaults in force");
+        Log("Options: no file at " + Xenu::PathToUtf8(file_path) + ", core defaults in force");
         if (m_create_persistence_if_missing)
             SerializeToFile();
         return;
@@ -360,7 +430,7 @@ void OptionsHandler::DeserializeFromFile()
     std::ifstream file(file_path);
     if (!file.is_open())
     {
-        LogError("Failed to open options file: " + file_path.string());
+        LogError("Failed to open options file: " + Xenu::PathToUtf8(file_path));
         return;
     }
 
@@ -403,7 +473,7 @@ void OptionsHandler::DeserializeFromFile()
             ++stale;
         }
     }
-    Log("Options: read " + file_path.string() + ", " + std::to_string(applied) + " key(s) applied" +
+    Log("Options: read " + Xenu::PathToUtf8(file_path) + ", " + std::to_string(applied) + " key(s) applied" +
         (stale ? ", " + std::to_string(stale) + " unknown to this core" : std::string()));
 }
 }

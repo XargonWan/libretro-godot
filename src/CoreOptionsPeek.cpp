@@ -1,4 +1,5 @@
 #include "CoreOptionsPeek.hpp"
+#include "Utf8Path.hpp"
 
 #include <cstdarg>
 #include <cstdio>
@@ -8,6 +9,7 @@
 
 #include "Debug.hpp"
 #include "DynLib.hpp"
+#include "Wrapper.hpp"
 
 namespace Xenu
 {
@@ -103,7 +105,7 @@ bool PeekEnvironment(unsigned cmd, void* data)
 
     case RETRO_ENVIRONMENT_GET_LANGUAGE:
         if (data)
-            *static_cast<unsigned*>(data) = RETRO_LANGUAGE_ENGLISH;
+            *static_cast<unsigned*>(data) = Wrapper::GetLanguage();
         return true;
 
     default:
@@ -114,7 +116,7 @@ bool PeekEnvironment(unsigned cmd, void* data)
 
 bool PeekCoreOptions(const std::string& core_path, const PeekDirectories& directories, OptionsHandler& out)
 {
-    if (!std::filesystem::is_regular_file(core_path))
+    if (!std::filesystem::is_regular_file(Xenu::PathFromUtf8(core_path)))
     {
         LogError("PeekCoreOptions: core not found: " + core_path);
         return false;

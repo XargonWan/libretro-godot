@@ -1,4 +1,5 @@
 #include "Wrapper.hpp"
+#include "Utf8Path.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -76,9 +77,9 @@ void Wrapper::LoadSramFromSource()
         std::memcpy(sram, m_sram_pending.ptr(), n);
         Log("SRAM: applied " + std::to_string(n) + " injected bytes (netplay)");
     }
-    else if (!m_sram_path.empty() && std::filesystem::is_regular_file(m_sram_path))
+    else if (!m_sram_path.empty() && std::filesystem::is_regular_file(Xenu::PathFromUtf8(m_sram_path)))
     {
-        std::ifstream file(m_sram_path, std::ios::binary | std::ios::ate);
+        std::ifstream file(Xenu::PathFromUtf8(m_sram_path), std::ios::binary | std::ios::ate);
         if (file)
         {
             size_t file_size = static_cast<size_t>(file.tellg());
@@ -138,10 +139,10 @@ void Wrapper::FlushSramIfDirty(bool final_flush)
     }
 
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(m_sram_path).parent_path(), ec);
+    std::filesystem::create_directories(Xenu::PathFromUtf8(m_sram_path).parent_path(), ec);
     if (ec)
         LogWarning("SRAM: cannot create directory for " + m_sram_path + " - " + ec.message());
-    std::ofstream file(m_sram_path, std::ios::binary | std::ios::trunc);
+    std::ofstream file(Xenu::PathFromUtf8(m_sram_path), std::ios::binary | std::ios::trunc);
     if (!file)
     {
         LogError("SRAM: cannot write " + m_sram_path);
@@ -235,14 +236,14 @@ void Wrapper::FlushPackIfDirty(bool final_flush)
     }
 
     std::error_code ec;
-    std::filesystem::path target(m_pack_path);
+    std::filesystem::path target = Xenu::PathFromUtf8(m_pack_path);
     std::filesystem::path tmp = target;
     tmp += ".part";
     {
         std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
         if (!file)
         {
-            LogError("Pack: cannot write " + tmp.string());
+            LogError("Pack: cannot write " + Xenu::PathToUtf8(tmp));
             return;
         }
         file.write(static_cast<const char*>(pack), size);
@@ -250,7 +251,7 @@ void Wrapper::FlushPackIfDirty(bool final_flush)
         {
             file.close();
             std::filesystem::remove(tmp, ec);
-            LogError("Pack: short write to " + tmp.string());
+            LogError("Pack: short write to " + Xenu::PathToUtf8(tmp));
             return;
         }
     }
@@ -319,9 +320,9 @@ void Wrapper::LoadSramBFromSource()
     if (!m_sram_b_path.empty())
     {
         Log("SRAM B: watching " + std::to_string(size) + " bytes for " + m_sram_b_path);
-        if (std::filesystem::is_regular_file(m_sram_b_path))
+        if (std::filesystem::is_regular_file(Xenu::PathFromUtf8(m_sram_b_path)))
         {
-            std::ifstream file(m_sram_b_path, std::ios::binary | std::ios::ate);
+            std::ifstream file(Xenu::PathFromUtf8(m_sram_b_path), std::ios::binary | std::ios::ate);
             if (file)
             {
                 size_t file_size = static_cast<size_t>(file.tellg());
@@ -375,10 +376,10 @@ void Wrapper::FlushSramBIfDirty(bool final_flush)
     }
 
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(m_sram_b_path).parent_path(), ec);
+    std::filesystem::create_directories(Xenu::PathFromUtf8(m_sram_b_path).parent_path(), ec);
     if (ec)
         LogWarning("SRAM B: cannot create directory for " + m_sram_b_path + " - " + ec.message());
-    std::ofstream file(m_sram_b_path, std::ios::binary | std::ios::trunc);
+    std::ofstream file(Xenu::PathFromUtf8(m_sram_b_path), std::ios::binary | std::ios::trunc);
     if (!file)
     {
         LogError("SRAM B: cannot write " + m_sram_b_path);
@@ -437,9 +438,9 @@ void Wrapper::LoadRtcFromSource()
     if (rtc == nullptr || size == 0)
         return;
 
-    if (std::filesystem::is_regular_file(m_rtc_path))
+    if (std::filesystem::is_regular_file(Xenu::PathFromUtf8(m_rtc_path)))
     {
-        std::ifstream file(m_rtc_path, std::ios::binary | std::ios::ate);
+        std::ifstream file(Xenu::PathFromUtf8(m_rtc_path), std::ios::binary | std::ios::ate);
         const size_t file_size = file ? static_cast<size_t>(file.tellg()) : 0;
         std::vector<uint8_t> bytes(size);
         if (!file)
@@ -487,8 +488,8 @@ void Wrapper::FlushRtcIfDirty(bool final_flush)
         return;
 
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(m_rtc_path).parent_path(), ec);
-    std::ofstream file(m_rtc_path, std::ios::binary | std::ios::trunc);
+    std::filesystem::create_directories(Xenu::PathFromUtf8(m_rtc_path).parent_path(), ec);
+    std::ofstream file(Xenu::PathFromUtf8(m_rtc_path), std::ios::binary | std::ios::trunc);
     if (!file)
     {
         LogError("RTC: cannot write " + m_rtc_path);
@@ -684,7 +685,7 @@ void Wrapper::LoadSramRegion(int index)
     std::vector<uint8_t> bytes;
     if (std::filesystem::is_regular_file(r.path))
     {
-        std::ifstream file(r.path, std::ios::binary | std::ios::ate);
+        std::ifstream file(Xenu::PathFromUtf8(r.path), std::ios::binary | std::ios::ate);
         if (file)
         {
             std::streamsize on_disk = file.tellg();
@@ -742,11 +743,11 @@ void Wrapper::FlushSramRegionIfDirty(int index, bool final_flush)
     }
 
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(r.path).parent_path(), ec);
+    std::filesystem::create_directories(Xenu::PathFromUtf8(r.path).parent_path(), ec);
     if (ec)
         LogWarning("PAK " + std::to_string(index) + ": cannot create directory for " + r.path +
                    " - " + ec.message());
-    std::ofstream file(r.path, std::ios::binary | std::ios::trunc);
+    std::ofstream file(Xenu::PathFromUtf8(r.path), std::ios::binary | std::ios::trunc);
     if (!file)
     {
         LogError("PAK " + std::to_string(index) + ": cannot write " + r.path);
@@ -804,7 +805,7 @@ void Wrapper::SetTransferPak(int port, const godot::String& rom_path, const godo
     if (!ram.empty())
     {
         std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(ram).parent_path(), ec);
+        std::filesystem::create_directories(Xenu::PathFromUtf8(ram).parent_path(), ec);
         if (ec)
             LogError("Transfer Pak: cannot create save directory for " + ram);
     }
@@ -877,6 +878,103 @@ unsigned Wrapper::TransferPakGenerationFor(unsigned port)
         return 0;
     std::lock_guard<std::mutex> lock(m_transfer_pak_mutex);
     return m_transfer_pak_generation[port];
+}
+
+// -- Save regions by memory id (SaveRegions.hpp) ------------------------------
+
+void Wrapper::WireSaveRegions()
+{
+    if (m_save_regions_wired)
+        return;
+    m_save_regions_wired = true;
+    m_save_regions.SetCore(
+        [this](unsigned id) -> void* {
+            return (m_core && m_core->retro_get_memory_data) ? m_core->retro_get_memory_data(id) : nullptr;
+        },
+        [this](unsigned id) -> size_t {
+            return (m_core && m_core->retro_get_memory_size) ? m_core->retro_get_memory_size(id) : 0;
+        });
+    m_save_regions.SetLog([](int level, const std::string& line) {
+        if (level >= 2)
+            LogError(line);
+        else if (level == 1)
+            LogWarning(line);
+        else
+            Log(line);
+    });
+    // Announced like every other save, so RomM sync and the save panels hear
+    // about a region's file the moment it is complete on disk.
+    m_save_regions.SetFlushed([this](const std::string& path, size_t size, bool final_flush) {
+        if (Libretro* node = LiveLibretroNode())
+            node->NotifySramFlushed(godot::String::utf8(path.c_str()), static_cast<int64_t>(size), final_flush);
+    });
+}
+
+void Wrapper::SetSaveRegionPath(unsigned memory_id, const godot::String& path,
+                                int64_t fallback_offset, int64_t fallback_length)
+{
+    SaveRegionOp op;
+    op.kind = SaveRegionOp::BIND;
+    op.binding.id = memory_id;
+    op.binding.path = path.utf8().get_data();
+    op.binding.fallback_offset = fallback_offset;
+    op.binding.fallback_length = fallback_length > 0 ? static_cast<size_t>(fallback_length) : 0;
+    std::lock_guard<std::mutex> lock(m_save_region_mutex);
+    m_save_region_ops.push_back(std::move(op));
+    m_save_region_dirty.store(true, std::memory_order_release);
+}
+
+void Wrapper::SetSaveRegionData(unsigned memory_id, const godot::PackedByteArray& data)
+{
+    SaveRegionOp op;
+    op.kind = SaveRegionOp::DATA;
+    op.binding.id = memory_id;
+    op.binding.data.assign(data.ptr(), data.ptr() + data.size());
+    op.binding.has_data = true;
+    std::lock_guard<std::mutex> lock(m_save_region_mutex);
+    m_save_region_ops.push_back(std::move(op));
+    m_save_region_dirty.store(true, std::memory_order_release);
+}
+
+void Wrapper::ClearSaveRegion(unsigned memory_id)
+{
+    SaveRegionOp op;
+    op.kind = SaveRegionOp::UNBIND;
+    op.binding.id = memory_id;
+    std::lock_guard<std::mutex> lock(m_save_region_mutex);
+    m_save_region_ops.push_back(std::move(op));
+    m_save_region_dirty.store(true, std::memory_order_release);
+}
+
+void Wrapper::ClearSaveRegions()
+{
+    SaveRegionOp op;
+    op.kind = SaveRegionOp::CLEAR;
+    std::lock_guard<std::mutex> lock(m_save_region_mutex);
+    m_save_region_ops.push_back(std::move(op));
+    m_save_region_dirty.store(true, std::memory_order_release);
+}
+
+void Wrapper::ApplySaveRegionOps(bool running)
+{
+    WireSaveRegions();
+    if (!m_save_region_dirty.exchange(false, std::memory_order_acq_rel))
+        return;
+    std::vector<SaveRegionOp> ops;
+    {
+        std::lock_guard<std::mutex> lock(m_save_region_mutex);
+        ops.swap(m_save_region_ops);
+    }
+    for (const SaveRegionOp& op : ops)
+    {
+        switch (op.kind)
+        {
+        case SaveRegionOp::BIND:   m_save_regions.Bind(op.binding, running); break;
+        case SaveRegionOp::DATA:   m_save_regions.SetData(op.binding.id, op.binding.data); break;
+        case SaveRegionOp::UNBIND: m_save_regions.Unbind(op.binding.id); break;
+        case SaveRegionOp::CLEAR:  m_save_regions.Clear(); break;
+        }
+    }
 }
 
 }

@@ -1,5 +1,7 @@
 #include "VideoHandler.hpp"
 
+#include <cstdlib>
+
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 
 #if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
@@ -44,25 +46,26 @@ void VideoHandler::RefreshCallback(const void* data, uint32_t width, uint32_t he
         return;
     }
 
-    auto complete_vulkan_frame = [&instance]() {
-        if (instance->m_video_handler->m_vulkan_ctx)
-            instance->m_video_handler->m_vulkan_ctx->CompleteFrameWithoutReadback();
-    };
-
     // set_signal_semaphore is consumed by the next video_refresh and must be
     // signalled even for a duplicated/empty frame. Returning here without a
     // queue submission can leave the core waiting forever before its next run.
+    //
+    // A duplicated frame means "show the last one", and every hardware readback
+    // returns the frame BEFORE the one it copies, so the last one is still in
+    // flight: hand it over now rather than leave the picture a frame behind for
+    // as long as the core dupes.
     if (!data || width == 0 || height == 0)
     {
-        complete_vulkan_frame();
+        instance->m_video_handler->FinishInFlightFrame(instance, true);
         return;
     }
 
     // Rollback replay: skip texture uploads for intermediate replayed frames
-    // (only the final frame of the replay refreshes the screen).
+    // (only the final frame of the replay refreshes the screen). The frame in
+    // flight is from before the rollback: never show it.
     if (instance->IsNetplayReplayVideoMuted())
     {
-        complete_vulkan_frame();
+        instance->m_video_handler->FinishInFlightFrame(instance, false);
         return;
     }
 
@@ -73,24 +76,37 @@ void VideoHandler::RefreshCallback(const void* data, uint32_t width, uint32_t he
     {
         pixel_data.resize((int64_t)width * height * 4);
 
+        // Every hardware path below copies THIS frame and returns the one
+        // before it (ReadbackMode.hpp), so the size to upload is the returned
+        // frame's, not this refresh's. False is "nothing to show": a dropped
+        // frame, or the first refresh. pixel_data is then the zero-filled
+        // buffer resized above, and uploading it would black the screen for a
+        // frame, so keep the last good frame instead.
+        uint32_t shown_w = width, shown_h = height;
         if (instance->m_video_handler->m_vulkan_ctx)
         {
-            // Vulkan path: readback from Vulkan image via staging buffer.
-            // False is a dropped frame, and pixel_data is then still the buffer
-            // resized above, which Godot zero-fills - so uploading it would
-            // black the screen for a frame. Keep the last good frame instead.
             if (!instance->m_video_handler->m_vulkan_ctx->ReadbackToPixels(width, height, pixel_data,
-                    &instance->m_video_handler->m_transfer_stats))
+                    shown_w, shown_h, &instance->m_video_handler->m_transfer_stats))
                 return;
+            width = shown_w;
+            height = shown_h;
         }
 #ifdef _WIN32
         else if (instance->m_video_handler->m_d3d11_ctx)
         {
-            instance->m_video_handler->m_d3d11_ctx->ReadbackToPixels(width, height, pixel_data);
+            if (!instance->m_video_handler->m_d3d11_ctx->ReadbackToPixels(width, height, pixel_data,
+                    shown_w, shown_h, &instance->m_video_handler->m_transfer_stats))
+                return;
+            width = shown_w;
+            height = shown_h;
         }
         else if (instance->m_video_handler->m_d3d12_ctx)
         {
-            instance->m_video_handler->m_d3d12_ctx->ReadbackToPixels(width, height, pixel_data);
+            if (!instance->m_video_handler->m_d3d12_ctx->ReadbackToPixels(width, height, pixel_data,
+                    shown_w, shown_h, &instance->m_video_handler->m_transfer_stats))
+                return;
+            width = shown_w;
+            height = shown_h;
         }
 #endif
         else
@@ -99,7 +115,7 @@ void VideoHandler::RefreshCallback(const void* data, uint32_t width, uint32_t he
             LogError("Hardware frame arrived without a Vulkan context on macOS.");
             return;
 #else
-            // OpenGL path: read pixels from the current framebuffer.
+            // OpenGL path: GlReadback reads the framebuffer we handed the core.
             //
             // Deliberately NOT followed by a buffer swap. get_current_framebuffer()
             // hands the core FBO 0, the back buffer of a hidden, never-presented
@@ -109,28 +125,23 @@ void VideoHandler::RefreshCallback(const void* data, uint32_t width, uint32_t he
             // every pixel would not notice; ScummVM updates only dirty
             // rectangles, so its picture would alternate between two half-stale
             // images.
-            // Read the framebuffer we HANDED the core, not whichever one it
-            // happened to leave bound. A core is under no obligation to restore
-            // the binding, and GLideN64 (ParaLLEl N64) returns from retro_run
-            // with one of its own FBOs still current. Reading that gave a
-            // top-down image, which the bottom-up flip below then turned upside
-            // down -- the same game was correct on that core's software and
-            // Vulkan renderers, which take neither this path nor the flip.
             //
-            // Desktop GL: glBindFramebuffer is not in the GL 1.1 headers
-            // SDL_opengl.h exposes, so it is resolved once at runtime. A failed
-            // lookup reads whatever is bound -- the old behaviour, not a black
-            // screen. GLES3 on Android declares it outright.
-#if defined(__ANDROID__)
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-#else
-            using BindFbo = void(APIENTRY*)(GLenum, GLuint);
-            static BindFbo bind_fbo =
-                reinterpret_cast<BindFbo>(SDL_GL_GetProcAddress("glBindFramebuffer"));
-            if (bind_fbo)
-                bind_fbo(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
-#endif
-            glReadPixels(0, 0, (int)width, (int)height, GL_RGBA, GL_UNSIGNED_BYTE, pixel_data.ptrw());
+            // It reads FBO 0, not whichever one the core left bound (GLideN64
+            // returns with one of its own current, which came out upside down).
+            //
+            // Asynchronous where the context allows: the read of THIS frame is
+            // queued and the previous frame's is returned, so the emulation
+            // thread no longer waits for the GPU to finish every frame (on the
+            // Quest's tiler that wait was the frame's whole GPU time). False is
+            // "nothing to show yet" -- keep the last texture.
+            if (!instance->m_video_handler->m_gl_readback.Read(width, height,
+                    instance->m_video_handler->m_hw_context_type == RETRO_HW_CONTEXT_OPENGLES2 ||
+                        (instance->m_video_handler->m_hw_context_type == RETRO_HW_CONTEXT_OPENGLES_VERSION &&
+                         instance->m_video_handler->m_hw_version_major < 3),
+                    pixel_data, shown_w, shown_h, &instance->m_video_handler->m_transfer_stats))
+                return;
+            width = shown_w;
+            height = shown_h;
 #endif
         }
 
@@ -301,8 +312,76 @@ void VideoHandler::DeInit()
     DestroyHwRenderContext();
 }
 
+void VideoHandler::FinishInFlightFrame(Wrapper* wrapper, bool deliver)
+{
+    PackedByteArray pending;
+    uint32_t pending_w = 0, pending_h = 0;
+    bool got = false;
+    if (m_vulkan_ctx)
+    {
+        // Always called: it also consumes the core's semaphores and command
+        // buffers for this refresh, which must happen even with no image.
+        got = m_vulkan_ctx->CompleteFrameWithoutReadback(deliver, pending, pending_w, pending_h,
+                                                         &m_transfer_stats);
+    }
+#ifdef _WIN32
+    else if (m_d3d11_ctx)
+        got = deliver ? m_d3d11_ctx->TakePending(pending, pending_w, pending_h, &m_transfer_stats)
+                      : (m_d3d11_ctx->Discard(), false);
+    else if (m_d3d12_ctx)
+        got = deliver ? m_d3d12_ctx->TakePending(pending, pending_w, pending_h, &m_transfer_stats)
+                      : (m_d3d12_ctx->Discard(), false);
+#endif
+    else if (UsesGlReadback())
+        got = deliver ? m_gl_readback.TakePending(pending, pending_w, pending_h, &m_transfer_stats)
+                      : (m_gl_readback.Discard(), false);
+
+    if (got)
+        QueueFrame(wrapper, pending, pending_w, pending_h, HwFrameNeedsFlip());
+}
+
+bool VideoHandler::UsesGlReadback() const
+{
+#if defined(__APPLE__)
+    return false;
+#else
+    if (!m_context_reset || m_vulkan_ctx)
+        return false;
+#ifdef _WIN32
+    if (m_d3d11_ctx || m_d3d12_ctx)
+        return false;
+#endif
+    switch (m_hw_context_type)
+    {
+    case RETRO_HW_CONTEXT_OPENGL:
+    case RETRO_HW_CONTEXT_OPENGL_CORE:
+    case RETRO_HW_CONTEXT_OPENGLES2:
+    case RETRO_HW_CONTEXT_OPENGLES3:
+    case RETRO_HW_CONTEXT_OPENGLES_VERSION:
+        return true;
+    default:
+        return false;
+    }
+#endif
+}
+
+bool VideoHandler::GlContextCurrent() const
+{
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+    return m_sdl_gl_context && SDL_GL_GetCurrentContext() == m_sdl_gl_context;
+#elif defined(__ANDROID__)
+    return m_egl_context != EGL_NO_CONTEXT && eglGetCurrentContext() == m_egl_context;
+#else
+    return false;
+#endif
+}
+
 void VideoHandler::DestroyHwRenderContext()
 {
+    // Before the context goes: its buffers and fences die with it, but are
+    // freed properly when this thread still has it current.
+    m_gl_readback.Release(GlContextCurrent());
+
     // Destroy Vulkan context before platform-specific GL teardown.
     if (m_vulkan_ctx)
     {
@@ -621,6 +700,86 @@ bool VideoHandler::SetRotation(uint32_t rotation)
     m_rotation = rotation;
     EditGeometry([&](VideoGeometry& g) { g.rotation = rotation; });
     return true;
+}
+
+bool VideoHandler::SetVideoViews(const retro_video_views* map)
+{
+    if (!map)
+        return false;
+    if (map->num_views > 0 && !map->views)
+    {
+        LogWarning("[Views] refused: " + std::to_string(map->num_views) + " views and no array");
+        return false;
+    }
+
+    std::vector<VideoView> views;
+    views.reserve(map->num_views);
+    for (unsigned i = 0; i < map->num_views && i < kVideoViewsMax; ++i)
+    {
+        const retro_video_view& v = map->views[i];
+        views.push_back({v.x, v.y, v.width, v.height, v.screen, v.eye, v.aspect_ratio});
+    }
+    if (map->num_views > kVideoViewsMax || !ValidateVideoViews(views))
+    {
+        LogWarning("[Views] refused an invalid map of " + std::to_string(map->num_views) + " views");
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(m_geometry_mutex);
+    bool same = views.size() == m_views.size();
+    for (size_t i = 0; same && i < views.size(); ++i)
+    {
+        const VideoView& a = views[i];
+        const VideoView& b = m_views[i];
+        same = a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
+               a.screen == b.screen && a.eye == b.eye && a.aspect == b.aspect;
+    }
+    if (same)
+        return true;   // the core resends every retro_run; only a change is news
+
+    std::string desc;
+    for (const VideoView& v : views)
+        desc += " [screen " + std::to_string(v.screen) + " eye " + std::to_string(v.eye) + " " +
+                std::to_string(v.x) + "," + std::to_string(v.y) + " " +
+                std::to_string(v.width) + "x" + std::to_string(v.height) + "]";
+    LogWarning("[Views] map of " + std::to_string(views.size()) + " views:" + (desc.empty() ? " cleared" : desc));
+
+    m_views = std::move(views);
+    m_geometry_serial.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+bool VideoHandler::GetVideoViewsStatus(unsigned* status) const
+{
+    if (!status)
+        return false;
+    // Presented as screens in the room; no stereo pairs, no head tracking.
+    // XENU_NO_VIDEO_VIEWS=1 answers "not presented": a probe's control leg.
+    static const bool s_off = [] {
+        const char* v = std::getenv("XENU_NO_VIDEO_VIEWS");
+        return v && *v && *v != '0';
+    }();
+    *status = s_off ? 0u : RETRO_VIDEO_VIEWS_STATUS_PRESENTS;
+    return true;
+}
+
+std::vector<VideoView> VideoHandler::GetVideoViews() const
+{
+    std::lock_guard<std::mutex> lock(m_geometry_mutex);
+    if (m_views.empty())
+        return {};
+    if (m_geometry.rotation != 0)
+    {
+        if (!m_logged_rotated_views)
+        {
+            m_logged_rotated_views = true;
+            LogWarning("[Views] frame is rotated; showing it whole, the map is not rotated per view");
+        }
+        return {};
+    }
+    if (!VideoViewsFit(m_views, m_geometry.frame_width, m_geometry.frame_height))
+        return {};
+    return m_views;
 }
 
 VideoGeometry VideoHandler::GetGeometry() const

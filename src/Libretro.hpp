@@ -1,5 +1,6 @@
 #pragma once
 
+#include <godot_cpp/classes/audio_stream_player3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
@@ -212,12 +213,22 @@ public:
     /// integer per frame is the cheap way to learn the picture changed shape.
     int64_t GetVideoGeometrySerial() const;
 
+    /// The core's video views (RETRO_ENVIRONMENT_SET_VIDEO_VIEWS) that fit the
+    /// current frame: an Array of {rect: Rect2 normalized to the frame, screen,
+    /// eye, aspect}. Empty when the core sent none, or the frame is shown whole.
+    /// Changes bump GetVideoGeometrySerial().
+    godot::Array GetVideoViews() const;
+
     /// Whether the core asked for the controller display interface, which it
     /// uses to hand device screens such as a VMU's LCD over separately.
     bool HasControllerScreens() const;
     /// The screen of device `index` on controller `port` -- for a Dreamcast, the
     /// card in expansion slot `index` -- or null until the core has pushed one.
     godot::Ref<godot::ImageTexture> GetControllerScreenTexture(int port, int index);
+    /// Any device screen, through the device display interface: `location` 0 is a
+    /// controller (`index` its slot), 1 a memory card slot (a PocketStation, `index`
+    /// 0). Null until the core has pushed one.
+    godot::Ref<godot::ImageTexture> GetDeviceScreenTexture(int location, int port, int index);
 
     /// The same frame as a CPU-side Image — the buffer the texture was uploaded
     /// FROM, so reading it costs no GPU readback. A savestate thumbnail wants
@@ -244,6 +255,14 @@ public:
     /// Must be set before StartContent; it is read as the core loads.
     static void SetNoContentPassesNull(bool passes_null);
 
+    /// The player's name GET_USERNAME answers ("" = "Player"). Each run copies
+    /// it as it starts, so set it before StartContent.
+    static void SetUsername(const godot::String& username);
+
+    /// The retro_language GET_LANGUAGE answers (0 = English), for runs and for
+    /// PeekCoreOptions alike. Out-of-range values read as English.
+    static void SetLanguage(int language);
+
 
     /// Returns per-port controller info as Array[Dictionary{port, controllers: Array[{name,id}], current_id}].
     godot::Array GetControllerInfo();
@@ -256,6 +275,22 @@ public:
     /// on `port`, index 0 being a Wii Remote's speaker -- or -1 until that device
     /// has made a sound, and always -1 on the fallback backend.
     int GetControllerAudioVoiceId(int port, int index);
+    /// The voice a device at `location` (0 a controller, 1 a memory card slot)
+    /// plays on, or -1 until it has made a sound: a docked PocketStation is (1, slot, 0).
+    int GetDeviceAudioVoiceId(int location, int port, int index);
+    /// Play controller device `index` on `port` on two voices, left and right
+    /// (GetControllerAudioVoiceId the left, GetControllerAudioRightVoiceId the
+    /// right), rather than one: a Wii U GamePad's two speakers. Off by default.
+    void SetControllerAudioStereo(int port, int index, bool stereo);
+    /// Without Meta XR Audio: play device `index` on `port` at `location` (0 a
+    /// controller, 1 a memory card slot) on `player`, which the caller owns and
+    /// poses, rather than mixing it into the console's own sound. Ask every frame;
+    /// null hands it back. With the SDK the device has a voice and this is a no-op.
+    void SetDeviceAudioPlayer(int location, int port, int index, godot::AudioStreamPlayer3D* player);
+    /// True while that device plays on the player handed over above.
+    bool IsDeviceAudioOnPlayer(int location, int port, int index);
+    /// The right voice of a stereo controller device, or -1 (mono, or no sound yet).
+    int GetControllerAudioRightVoiceId(int port, int index);
 
     /// True once the audio sink is up and a backend has actually been chosen.
     ///
@@ -446,6 +481,19 @@ public:
     void SetSramRegionPath(int index, const godot::String& path, int64_t offset, int64_t length);
     void ClearSramRegion(int index);
 
+    /// One save MEDIUM bound to a file of its own by the core's memory id (an
+    /// N64 cartridge's EEPROM / SRAM / FlashRAM, a Controller Pak, a 64DD disk:
+    /// N64SaveRegions.hpp). Where the core does not answer the id, the same
+    /// bytes are taken from SAVE_RAM at `fallback_offset` (-1: none). Takes
+    /// effect at the next load, or at once while content runs. A machine bound
+    /// this way gets no SetSramPath. See Wrapper::SetSaveRegionPath.
+    void SetSaveRegionPath(int64_t memory_id, const godot::String& path,
+                           int64_t fallback_offset, int64_t fallback_length);
+    /// Netplay: the bytes a region starts from at the next load.
+    void SetSaveRegionData(int64_t memory_id, const godot::PackedByteArray& data);
+    void ClearSaveRegion(int64_t memory_id);
+    void ClearSaveRegions();
+
     /// The Game Boy cartridge in the Transfer Pak on one controller's port, and
     /// where that cartridge's battery lives. Per PORT, unlike the `gb` subsystem
     /// and the sidecar, which share one cartridge across all four paks.
@@ -475,6 +523,32 @@ public:
     void SetDiskEjectState(bool ejected);
     /// Hand the core a new disc file at image `index` (tray must be open).
     void ReplaceDiskImage(int64_t index, const godot::String& path);
+    /// Put `path` in `unit`'s own image slot -- a 1541's disk, a Datasette's
+    /// tape -- or take it out with an empty path. The image the machine booted
+    /// from (a cartridge) stays in.
+    void AttachUnitImage(const godot::String& unit, const godot::String& path);
+    // ── NFC reader (amiibo) ──────────────────────────────────────────────────
+    /// Put the amiibo dump at `path` on this machine's NFC reader, which a core
+    /// reads through GET_NFC_INTERFACE. A save the game makes to the figure is
+    /// written back into that file → nfc_tag_written(path). False when the file
+    /// cannot be read or is too small to be a tag. The core sees it only while
+    /// it scans → nfc_scanning(scanning).
+    bool SetNfcTag(const godot::String& path);
+    /// Take the tag off the reader.
+    void ClearNfcTag();
+    /// Whether the core has the reader scanning now.
+    bool IsNfcScanning() const;
+    // ── Accessory media (e-Reader strips) ────────────────────────────────────
+    /// Ask for the core's readers → accessory_readers_changed(readers), an
+    /// Array of Dictionaries (index, kind, port, flags, momentary, name,
+    /// present). Also emitted whenever the core publishes its readers. Empty
+    /// when the core has none or nothing is running.
+    void RequestAccessoryReaders();
+    /// Put the file at `path` on reader `reader` → accessory_media_done(reader,
+    /// true, ok).
+    void InsertAccessoryMedia(int64_t reader, const godot::String& path);
+    /// Take the medium off reader `reader` → accessory_media_done(reader, false, ok).
+    void RemoveAccessoryMedia(int64_t reader);
     /// Netplay: apply a link-cable change right before running `frame` on every
     /// peer, so a plug seated mid-game joins the bus on one agreed frame rather
     /// than whenever each peer's hands happened to move. Same shape as

@@ -1,14 +1,17 @@
 #include "EnvironmentHandler.hpp"
+#include "Utf8Path.hpp"
 
 #include <godot_cpp/variant/string.hpp>
 
 #include "LinkCoordinator.hpp"
 #include "Wrapper.hpp"
+#include "N64SaveRegions.hpp"
 #include "Debug.hpp"
 #include "InputHandler.hpp"
 #include "VideoHandler.hpp"
 #include <libretro_vulkan.h>
 
+#include <cctype>
 #include <filesystem>
 #include <mutex>
 #include <unordered_set>
@@ -150,12 +153,13 @@ static bool runloop_clear_all_thread_waits(uint32_t clear_threads, void* data)
     X(RETRO_ENVIRONMENT_GET_DEVICE_POWER) \
     X(RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE) \
     X(RETRO_ENVIRONMENT_GET_LINK_INTERFACE) \
-    X(RETRO_ENVIRONMENT_GET_LINK_INTERFACE_FINAL) \
     X(RETRO_ENVIRONMENT_GET_TRANSFER_PAK_INTERFACE) \
-    X(RETRO_ENVIRONMENT_GET_TRANSFER_PAK_INTERFACE_FINAL) \
     X(RETRO_ENVIRONMENT_GET_CONTROLLER_AUDIO_INTERFACE) \
-    X(RETRO_ENVIRONMENT_GET_CONTROLLER_AUDIO_INTERFACE_FINAL) \
     X(RETRO_ENVIRONMENT_GET_CONTROLLER_DISPLAY_INTERFACE) \
+    X(RETRO_ENVIRONMENT_GET_DEVICE_DISPLAY_INTERFACE) \
+    X(RETRO_ENVIRONMENT_SET_ACCESSORY_INTERFACE) \
+    X(RETRO_ENVIRONMENT_GET_NFC_INTERFACE)     X(RETRO_ENVIRONMENT_GET_JOYPAD_ID_COUNT) \
+    X(RETRO_ENVIRONMENT_GET_N64_SAVE_REGIONS) \
     X(RETRO_ENVIRONMENT_GET_PLAYLIST_DIRECTORY) \
     X(RETRO_ENVIRONMENT_GET_FILE_BROWSER_START_DIRECTORY) \
     X(RETRO_ENVIRONMENT_RETROARCH_START_BLOCK) \
@@ -299,7 +303,7 @@ bool EnvironmentHandler::Callback(uint32_t cmd, void* data)
     case RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO:                                  return instance->m_environment_handler->SetSubsystemInfo(static_cast<const retro_subsystem_info*>(data));
     case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:                                 return instance->m_input_handler->SetControllerInfo(static_cast<const retro_controller_info*>(data));
     case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:                                     return instance->m_environment_handler->SetMemoryMaps(static_cast<const retro_memory_map*>(data));
-    case RETRO_ENVIRONMENT_SET_GEOMETRY:                                        return instance->m_video_handler->SetGeometry(static_cast<const retro_game_geometry*>(data));
+    case RETRO_ENVIRONMENT_SET_GEOMETRY:                                        return instance->SetGeometry(static_cast<const retro_game_geometry*>(data));
     case RETRO_ENVIRONMENT_GET_USERNAME:                                        return instance->m_environment_handler->GetUsername(static_cast<const char**>(data));
     case RETRO_ENVIRONMENT_GET_LANGUAGE:                                        return instance->m_environment_handler->GetLanguage(static_cast<retro_language*>(data));
     // Optional per-frame optimization (core renders straight into our framebuffer);
@@ -360,15 +364,37 @@ bool EnvironmentHandler::Callback(uint32_t cmd, void* data)
     case RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE:                            return instance->m_microphone_handler->GetMicrophoneInterface(static_cast<retro_microphone_interface*>(data));
     case RETRO_ENVIRONMENT_GET_DEVICE_POWER:                                    return EnvironmentNotImplemented(cmd);
     case RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE:                             return EnvironmentNotImplemented(cmd);
-    // Both spellings: cores probe the experimental number today, and will
-    // find the plain one if libretro ever assigns it.
-    case RETRO_ENVIRONMENT_GET_LINK_INTERFACE:
-    case RETRO_ENVIRONMENT_GET_LINK_INTERFACE_FINAL:                            return instance->m_environment_handler->GetLinkInterface(static_cast<retro_link_interface*>(data));
-    case RETRO_ENVIRONMENT_GET_TRANSFER_PAK_INTERFACE:
-    case RETRO_ENVIRONMENT_GET_TRANSFER_PAK_INTERFACE_FINAL:                     return instance->m_environment_handler->GetTransferPakInterface(static_cast<retro_transfer_pak_interface*>(data), instance);
-    case RETRO_ENVIRONMENT_GET_CONTROLLER_AUDIO_INTERFACE:
-    case RETRO_ENVIRONMENT_GET_CONTROLLER_AUDIO_INTERFACE_FINAL:                 return instance->m_environment_handler->GetControllerAudioInterface(static_cast<retro_controller_audio_interface*>(data), instance);
+    case RETRO_ENVIRONMENT_GET_LINK_INTERFACE:                                   return instance->m_environment_handler->GetLinkInterface(static_cast<retro_link_interface*>(data));
+    case RETRO_ENVIRONMENT_GET_TRANSFER_PAK_INTERFACE:                           return instance->m_environment_handler->GetTransferPakInterface(static_cast<retro_transfer_pak_interface*>(data), instance);
+    case RETRO_ENVIRONMENT_GET_CONTROLLER_AUDIO_INTERFACE:                       return instance->m_environment_handler->GetControllerAudioInterface(static_cast<retro_controller_audio_interface*>(data), instance);
     case RETRO_ENVIRONMENT_GET_CONTROLLER_DISPLAY_INTERFACE:                     return instance->m_environment_handler->GetControllerDisplayInterface(static_cast<retro_controller_display_interface*>(data), instance);
+    case RETRO_ENVIRONMENT_SET_VIDEO_VIEWS:                                      return instance->m_video_handler->SetVideoViews(static_cast<const retro_video_views*>(data));
+    case RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS:                               return instance->m_video_handler->GetVideoViewsStatus(static_cast<unsigned*>(data));
+    case RETRO_ENVIRONMENT_GET_DEVICE_DISPLAY_INTERFACE:                         return instance->m_environment_handler->GetDeviceDisplayInterface(static_cast<retro_device_display_interface*>(data), instance);
+    case RETRO_ENVIRONMENT_SET_ACCESSORY_INTERFACE:                        return instance->m_environment_handler->SetAccessoryInterface(static_cast<const retro_accessory_interface*>(data), instance);
+    case RETRO_ENVIRONMENT_GET_NFC_INTERFACE:                                    return instance->m_environment_handler->GetNfcInterface(static_cast<retro_nfc_interface*>(data));
+    // Ids 0-31: the input word is 32 bits (InputHandler::m_joypad_buttons), and a
+    // core reads past the RetroPad's sixteen only after asking (JoypadIdCount.hpp).
+    // XENU_NO_JOYPAD_ID_COUNT=1 refuses it as RetroArch does: a probe's control leg.
+    case RETRO_ENVIRONMENT_GET_JOYPAD_ID_COUNT:
+    {
+        const char* off = std::getenv("XENU_NO_JOYPAD_ID_COUNT");
+        if (!data || (off && *off && *off != '0'))
+            return false;
+        *static_cast<unsigned*>(data) = 32;
+        return true;
+    }
+    // RetroXR's N64 forks ask when they mount a 64DD disk: true when a save
+    // region is bound to the disk, and the core then writes no .disk_save.
+    case RETRO_ENVIRONMENT_GET_N64_SAVE_REGIONS:
+    {
+        if (!data)
+            return false;
+        bool owns = instance->OwnsSaveRegion(RETRO_MEMORY_N64_DD_DISK);
+        *static_cast<bool*>(data) = owns;
+        Log(std::string("N64: 64DD disk save kept by the ") + (owns ? "frontend" : "core"));
+        return true;
+    }
     case RETRO_ENVIRONMENT_GET_PLAYLIST_DIRECTORY:                              return EnvironmentNotImplemented(cmd);
     case RETRO_ENVIRONMENT_GET_FILE_BROWSER_START_DIRECTORY:                    return EnvironmentNotImplemented(cmd);
     // custom environment commands
@@ -405,10 +431,10 @@ bool EnvironmentHandler::GetSystemDirectory(const char** directory)
         return false;
     }
 
-    if (!std::filesystem::is_directory(m_system_directory))
+    if (!std::filesystem::is_directory(Xenu::PathFromUtf8(m_system_directory)))
     {
         std::error_code ec;
-        std::filesystem::create_directories(m_system_directory, ec);
+        std::filesystem::create_directories(Xenu::PathFromUtf8(m_system_directory), ec);
         if (ec)
         {
             LogError("Failed to create system directory: " + m_system_directory + " - " + ec.message());
@@ -433,10 +459,10 @@ bool EnvironmentHandler::GetSaveDirectory(const char** directory)
         return false;
     }
 
-    if (!std::filesystem::is_directory(m_save_directory))
+    if (!std::filesystem::is_directory(Xenu::PathFromUtf8(m_save_directory)))
     {
         std::error_code ec;
-        std::filesystem::create_directories(m_save_directory, ec);
+        std::filesystem::create_directories(Xenu::PathFromUtf8(m_save_directory), ec);
         if (ec)
         {
             LogError("Failed to create save directory: " + m_save_directory + " - " + ec.message());
@@ -461,10 +487,10 @@ bool EnvironmentHandler::GetCoreAssetsDirectory(const char** directory)
         return false;
     }
 
-    if (!std::filesystem::is_directory(m_core_assets_directory))
+    if (!std::filesystem::is_directory(Xenu::PathFromUtf8(m_core_assets_directory)))
     {
         std::error_code ec;
-        std::filesystem::create_directories(m_core_assets_directory, ec);
+        std::filesystem::create_directories(Xenu::PathFromUtf8(m_core_assets_directory), ec);
         if (ec)
         {
             LogError("Failed to create core assets directory: " + m_core_assets_directory + " - " + ec.message());
@@ -614,7 +640,7 @@ bool EnvironmentHandler::GetUsername(const char** username) const
 bool EnvironmentHandler::GetLanguage(retro_language* language) const
 {
     if (language)
-        *language = RETRO_LANGUAGE_ENGLISH;
+        *language = static_cast<retro_language>(Wrapper::GetLanguage());
     return true;
 }
 
@@ -776,6 +802,25 @@ bool EnvironmentHandler::ReplaceDiskImage(uint32_t index, const std::string& pat
     // Disc cores are need_fullpath, so a path-only game info suffices (this is
     // what RetroArch's "Load New Disc" sends for such cores).
     retro_game_info info = { path.c_str(), nullptr, 0, nullptr };
+    // A machine started with no disk (from a cartridge, a tape, or nothing) has an
+    // empty image list, and a core refuses to replace an index it does not have:
+    // add the slot first, as RetroArch's "Append Disc" does.
+    const uint32_t count = GetDiskImageCount();
+    if (index >= count)
+    {
+        const retro_add_image_index_t add = m_disk_control_ext_callback.add_image_index
+            ? m_disk_control_ext_callback.add_image_index
+            : m_disk_control_callback.add_image_index;
+        if (!add || !add())
+        {
+            LogWarning("Disk control: no image " + std::to_string(index) + " of " + std::to_string(count) +
+                       " and the core added none for " + path);
+            return false;
+        }
+        index = GetDiskImageCount() - 1;
+        Log("Disk control: added image " + std::to_string(index) + " (the list had " +
+            std::to_string(count) + ")");
+    }
     bool ok = false;
     if (m_disk_control_ext_callback.replace_image_index)
         ok = m_disk_control_ext_callback.replace_image_index(index, &info);
@@ -787,11 +832,116 @@ bool EnvironmentHandler::ReplaceDiskImage(uint32_t index, const std::string& pat
         return false;
     }
     if (ok)
+    {
+        m_slot_paths[index] = path;
         Log("Disk control: image " + std::to_string(index) + " replaced with " + path);
+    }
     else
         LogWarning("Disk control: core refused to replace image " + std::to_string(index) +
                    " with " + path);
     return ok;
+}
+
+bool EnvironmentHandler::AttachUnitImage(const std::string& unit, const std::string& path)
+{
+    const uint32_t count = GetDiskImageCount();
+    auto it = m_unit_images.find(unit);
+    const bool known = it != m_unit_images.end() && it->second < count;
+    if (path.empty())
+    {
+        if (!known)
+            return true;   // nothing of this unit's is in the core
+        if (!SetDiskImageIndex(it->second))
+            return false;
+        // Open only this unit's slot. A list already open was opened on another
+        // slot, and the core acts only on a change: close it here first.
+        if (GetDiskEjected())
+            SetDiskEjected(false);
+        const bool ok = SetDiskEjected(true);
+        Log("Disk control: " + unit + "'s image " + std::to_string(it->second) + " taken out");
+        return ok;
+    }
+    // A medium already in a slot (this unit's disk put back after a tape emptied the
+    // drives, the image the machine booted) is selected there. Replacing it again
+    // would make VICE drop the slot as a duplicate of itself.
+    int64_t found = FindDiskSlot(path);
+    if (found < 0)
+    {
+        // Only the last slot is replaced: VICE frees a slot's path before a dupe check
+        // that reads every slot but the last, so replacing an earlier one reads a null
+        // path and crashes. An earlier slot of this unit's is left; a new one is added.
+        const bool reuse = known && it->second + 1 == count;
+        // ReplaceDiskImage appends a slot for an index past the end.
+        if (!ReplaceDiskImage(reuse ? it->second : count, path))
+            return false;
+        if (reuse)
+            found = it->second;
+        else if (GetDiskImageCount() == count + 1)
+            found = count;
+        else if ((found = FindDiskSlot(path)) < 0)
+        {
+            // The core folded the new slot into one it had and we cannot tell which.
+            LogWarning("Disk control: the core kept no slot of its own for " + path);
+            return false;
+        }
+    }
+    const uint32_t index = uint32_t(found);
+    m_unit_images[unit] = index;
+    if (!SetDiskImageIndex(index))
+        return false;
+    // Open and close on this unit's own slot: what the core takes out is this
+    // unit's previous medium (if any), and the new one goes in.
+    SetDiskEjected(true);
+    const bool ok = SetDiskEjected(false);
+    LogOK("Disk control: " + unit + " holds " + path + " (image " + std::to_string(index) + ")");
+    return ok;
+}
+
+namespace
+{
+std::string NormalizedDiskPath(std::string path)
+{
+    for (char& c : path)
+    {
+        if (c == '\\')
+            c = '/';
+#ifdef _WIN32
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+#endif
+    }
+    return path;
+}
+}
+
+int64_t EnvironmentHandler::FindDiskSlot(const std::string& path) const
+{
+    const std::string want = NormalizedDiskPath(path);
+    // VICE converts a .nib to <temp>/<name>.g64 and reports that path.
+    std::string g64_name;
+    const size_t slash = want.find_last_of('/');
+    const std::string name = slash == std::string::npos ? want : want.substr(slash + 1);
+    const size_t dot = name.find_last_of('.');
+    if (dot != std::string::npos && (name.substr(dot) == ".nib" || name.substr(dot) == ".NIB"))
+        g64_name = "/" + name.substr(0, dot) + ".g64";
+    const uint32_t count = GetDiskImageCount();
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        auto ours = m_slot_paths.find(i);
+        if (ours != m_slot_paths.end() && NormalizedDiskPath(ours->second) == want)
+            return i;
+        if (!m_disk_control_ext_callback.get_image_path)
+            continue;
+        char buffer[4096] = {};
+        if (!m_disk_control_ext_callback.get_image_path(i, buffer, sizeof(buffer)) || !buffer[0])
+            continue;
+        const std::string theirs = NormalizedDiskPath(buffer);
+        if (theirs == want)
+            return i;
+        if (!g64_name.empty() && theirs.size() > g64_name.size()
+                && theirs.compare(theirs.size() - g64_name.size(), g64_name.size(), g64_name) == 0)
+            return i;
+    }
+    return -1;
 }
 
 bool EnvironmentHandler::GetThrottleState(retro_throttle_state* state)
@@ -893,7 +1043,7 @@ namespace
 {
 // Called on whichever thread runs the core's audio batch callback, just before
 // the batch it belongs with.
-bool ControllerAudioPushTrampoline(void* frontend_data, unsigned port, unsigned index,
+bool ControllerAudioPushTrampoline(void* frontend_data, unsigned location, unsigned port, unsigned index,
                                    const int16_t* data, size_t frames)
 {
     Wrapper* instance = static_cast<Wrapper*>(frontend_data);
@@ -902,14 +1052,22 @@ bool ControllerAudioPushTrampoline(void* frontend_data, unsigned port, unsigned 
         return true;
     if (!instance->m_audio_handler)
         return false;
-    return instance->m_audio_handler->PushControllerFrames(port, index, data, frames);
+    return instance->m_audio_handler->PushControllerFrames(location, port, index, data, frames);
 }
 
-// Any thread; the wrapper copies under its own lock.
+// Any thread; the wrapper copies under its own lock. The old call names a screen
+// on a controller only, which is the device interface's CONTROLLER location.
 bool ControllerDisplayRefreshTrampoline(void* frontend_data, unsigned port, unsigned index,
                                         const uint32_t* pixels, unsigned width, unsigned height)
 {
-    return static_cast<Wrapper*>(frontend_data)->StoreControllerScreen(port, index, pixels, width, height);
+    return static_cast<Wrapper*>(frontend_data)->StoreDeviceScreen(RETRO_DEVICE_DISPLAY_CONTROLLER,
+        port, index, pixels, width, height);
+}
+
+bool DeviceDisplayRefreshTrampoline(void* frontend_data, unsigned location, unsigned port, unsigned index,
+                                    const uint32_t* pixels, unsigned width, unsigned height)
+{
+    return static_cast<Wrapper*>(frontend_data)->StoreDeviceScreen(location, port, index, pixels, width, height);
 }
 }
 
@@ -934,5 +1092,185 @@ bool EnvironmentHandler::GetControllerDisplayInterface(retro_controller_display_
     iface->refresh           = &ControllerDisplayRefreshTrampoline;
     instance->NoteControllerScreensOffered();
     return true;
+}
+
+bool EnvironmentHandler::GetDeviceDisplayInterface(retro_device_display_interface* iface, Wrapper* instance)
+{
+    if (!iface || !instance)
+        return false;
+
+    iface->interface_version = RETRO_DEVICE_DISPLAY_INTERFACE_VERSION;
+    iface->frontend_data     = instance;
+    iface->refresh           = &DeviceDisplayRefreshTrampoline;
+    instance->NoteControllerScreensOffered();
+    Log("Device display interface: handed to the core (version "
+        + std::to_string(RETRO_DEVICE_DISPLAY_INTERFACE_VERSION) + ")");
+    return true;
+}
+
+namespace
+{
+// GET_NFC_INTERFACE's calls carry no frontend pointer, so each finds its
+// machine as every libretro callback does: the core calls from its emulation
+// thread, whose Wrapper is the thread's own.
+Wrapper* NfcWrapper()
+{
+    Wrapper* wrapper = Wrapper::GetCurrentThreadWrapper();
+    if (!wrapper)
+        LogWarning("NFC reader: called from a thread with no machine on it; answered as no reader");
+    return wrapper;
+}
+
+bool RETRO_CALLCONV NfcStartScan()
+{
+    Wrapper* w = NfcWrapper();
+    if (!w)
+        return false;
+    const bool was = w->m_nfc_reader.Scanning();
+    w->m_nfc_reader.StartScan();
+    if (!was)
+    {
+        Log("NFC reader: the core scans" + std::string(w->m_nfc_reader.HasTag()
+            ? " (" + w->m_nfc_reader.TagPath() + " is on it)" : " (nothing on it)"));
+        w->EmitSignalOnMainThread("nfc_scanning", godot::Array::make(true));
+    }
+    return true;
+}
+
+void RETRO_CALLCONV NfcStopScan()
+{
+    Wrapper* w = NfcWrapper();
+    if (!w || !w->m_nfc_reader.Scanning())
+        return;
+    w->m_nfc_reader.StopScan();
+    Log("NFC reader: the core stopped scanning");
+    w->EmitSignalOnMainThread("nfc_scanning", godot::Array::make(false));
+}
+
+retro_nfc_status RETRO_CALLCONV NfcGetStatus()
+{
+    Wrapper* w = NfcWrapper();
+    return w ? w->m_nfc_reader.Status() : RETRO_NFC_STATUS_UNSUPPORTED;
+}
+
+bool RETRO_CALLCONV NfcGetTagInfo(retro_nfc_tag_info* info)
+{
+    Wrapper* w = NfcWrapper();
+    // Version 1 is what GetNfcInterface hands out, so the core's struct may end
+    // before version 5's caps.
+    return w && w->m_nfc_reader.TagInfo(info, 1);
+}
+
+int RETRO_CALLCONV NfcRead(unsigned offset, uint8_t* buf, unsigned len)
+{
+    Wrapper* w = NfcWrapper();
+    return w ? w->m_nfc_reader.Read(offset, buf, len) : -1;
+}
+
+int RETRO_CALLCONV NfcWrite(unsigned offset, const uint8_t* buf, unsigned len)
+{
+    Wrapper* w = NfcWrapper();
+    if (!w)
+        return -1;
+    std::string path;
+    const int written = w->m_nfc_reader.Write(offset, buf, len, &path);
+    if (written < 0)
+    {
+        LogWarning("NFC reader: a write of " + std::to_string(len) + " bytes at " + std::to_string(offset)
+            + " did not reach the tag (none on the reader, out of range, or the file refused it)");
+        return -1;
+    }
+    LogOK("NFC reader: the core wrote " + std::to_string(written) + " bytes to " + path);
+    w->EmitSignalOnMainThread("nfc_tag_written", godot::Array::make(godot::String::utf8(path.c_str())));
+    return written;
+}
+}
+
+bool EnvironmentHandler::GetNfcInterface(retro_nfc_interface* iface)
+{
+    if (!iface)
+        return false;
+    const unsigned asked = iface->version;
+    if (asked < 1)
+    {
+        LogWarning("NFC interface: the core asked for version " + std::to_string(asked) + ", which is none");
+        return false;
+    }
+    // Version 1 only: a reader served from a dump has no sources to pick, no
+    // hardware to come and go, and no Mifare. Only version 1's pointers are
+    // written, because a core's struct is only as long as its own version.
+    iface->version      = 1;
+    iface->start_scan   = &NfcStartScan;
+    iface->stop_scan    = &NfcStopScan;
+    iface->get_status   = &NfcGetStatus;
+    iface->get_tag_info = &NfcGetTagInfo;
+    iface->read         = &NfcRead;
+    iface->write        = &NfcWrite;
+    Log("NFC interface: handed to the core at version 1 (it asked for " + std::to_string(asked) + ")");
+    return true;
+}
+
+bool EnvironmentHandler::SetAccessoryInterface(const retro_accessory_interface* iface, Wrapper* instance)
+{
+    m_accessory_media = {};
+    m_accessory_readers.clear();
+    if (!iface)
+    {
+        LogWarning("Accessory interface: the core passed none");
+        return false;
+    }
+    if (iface->interface_version != RETRO_ACCESSORY_INTERFACE_VERSION)
+    {
+        // A struct this build does not know the shape of is left unread.
+        LogWarning("Accessory interface: version " + std::to_string(iface->interface_version)
+            + " refused (this frontend knows " + std::to_string(RETRO_ACCESSORY_INTERFACE_VERSION) + ")");
+        if (instance)
+            instance->EmitAccessoryReaders();
+        return false;
+    }
+
+    m_accessory_media = *iface;
+    if (iface->readers)
+    {
+        for (unsigned i = 0; i < iface->num_readers; ++i)
+        {
+            const retro_accessory_reader& r = iface->readers[i];
+            m_accessory_readers.push_back({ r.kind, r.port, r.flags, r.name ? r.name : "" });
+        }
+    }
+    std::string list;
+    for (const AccessoryReader& r : m_accessory_readers)
+        list += (list.empty() ? "" : ", ") + r.name + " (kind " + std::to_string(r.kind)
+            + ", port " + (r.port == RETRO_ACCESSORY_PORT_CONSOLE ? std::string("console") : std::to_string(r.port))
+            + ", flags " + std::to_string(r.flags) + ")";
+    Log("Accessory interface: " + (m_accessory_readers.empty() ? std::string("no readers") : list)
+        + (m_accessory_media.insert ? "" : " -- no insert callback"));
+    if (instance)
+        instance->EmitAccessoryReaders();
+    return true;
+}
+
+bool EnvironmentHandler::InsertAccessoryMedia(unsigned reader, const std::string& path)
+{
+    if (reader >= m_accessory_readers.size() || !m_accessory_media.insert)
+    {
+        LogWarning("Accessory media: no reader " + std::to_string(reader) + " to take " + path);
+        return false;
+    }
+    return m_accessory_media.insert(reader, path.c_str());
+}
+
+bool EnvironmentHandler::RemoveAccessoryMedia(unsigned reader)
+{
+    if (reader >= m_accessory_readers.size() || !m_accessory_media.remove)
+        return false;
+    return m_accessory_media.remove(reader);
+}
+
+int EnvironmentHandler::AccessoryMediaPresent(unsigned reader) const
+{
+    if (reader >= m_accessory_readers.size() || !m_accessory_media.is_present)
+        return -1;
+    return m_accessory_media.is_present(reader) ? 1 : 0;
 }
 }

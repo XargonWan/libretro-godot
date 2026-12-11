@@ -7,8 +7,12 @@
 
 #include <libretro.h>
 
+#include "AccessoryInterface.hpp"
+#include "NfcInterface.hpp"
+#include "JoypadIdCount.hpp"
 #include "ControllerAudioInterface.hpp"
 #include "ControllerDisplayInterface.hpp"
+#include "DeviceDisplayInterface.hpp"
 #include "LinkInterface.hpp"
 #include "TransferPakInterface.hpp"
 
@@ -37,6 +41,35 @@ public:
     bool SetDiskEjected(bool ejected);
     bool SetDiskImageIndex(uint32_t index);
     bool ReplaceDiskImage(uint32_t index, const std::string& path);
+    // A unit beside the machine with its own drive (a C64's 1541, its Datasette):
+    // `unit` keeps an image slot of its own in the core's list, so putting its
+    // medium in -- or taking it out, with an empty `path` -- never ejects the image
+    // the machine booted from (a cartridge in its port stays in). The slot is
+    // appended the first time and reused after; the core routes each image to the
+    // device it belongs on (VICE: a tape to the Datasette, a disk to drive 8).
+    // A medium some slot already holds is selected there, not replaced again.
+    bool AttachUnitImage(const std::string& unit, const std::string& path);
+    // The slot holding `path`, by what the frontend put there or the core reports
+    // (VICE keeps a .nib as the .g64 it converts it to); -1 for none.
+    int64_t FindDiskSlot(const std::string& path) const;
+
+    // Accessory media (AccessoryInterface.hpp): the readers a core says it
+    // has -- an amiibo's NFC reader, an e-Reader's card slot -- and the calls
+    // that hand one a medium or take it away. EMULATION THREAD ONLY, like disk
+    // control: the core publishes from its own calls and the frontend's
+    // requests arrive as emulation-thread commands, so the table needs no lock.
+    struct AccessoryReader
+    {
+        unsigned kind = 0;
+        unsigned port = 0;
+        unsigned flags = 0;
+        std::string name;
+    };
+    const std::vector<AccessoryReader>& GetAccessoryReaders() const { return m_accessory_readers; }
+    bool InsertAccessoryMedia(unsigned reader, const std::string& path);
+    bool RemoveAccessoryMedia(unsigned reader);
+    /// 1 a medium is on it, 0 none, -1 the core cannot tell.
+    int AccessoryMediaPresent(unsigned reader) const;
 
     // Subsystems: multi-file content a core loads as one unit -- an N64
     // cartridge together with its 64DD disk, a pair of linked Game Boys, a
@@ -128,6 +161,13 @@ private:
     retro_vfs_interface m_vfs_interface;
     retro_disk_control_callback m_disk_control_callback = {};
     retro_disk_control_ext_callback m_disk_control_ext_callback = {};
+    // AttachUnitImage's slots: unit -> image index. This handler lives for one
+    // run of the core, so a new game starts with none.
+    std::unordered_map<std::string, uint32_t> m_unit_images;
+    // What ReplaceDiskImage put in each slot, as asked (before a core converts it).
+    std::unordered_map<uint32_t, std::string> m_slot_paths;
+    retro_accessory_interface m_accessory_media = {};
+    std::vector<AccessoryReader> m_accessory_readers;
 
     bool SetPerformanceLevel(uint32_t* level);
     bool GetSystemDirectory(const char** directory);
@@ -153,5 +193,8 @@ private:
     bool GetTransferPakInterface(retro_transfer_pak_interface* iface, Wrapper* instance);
     bool GetControllerAudioInterface(retro_controller_audio_interface* iface, Wrapper* instance);
     bool GetControllerDisplayInterface(retro_controller_display_interface* iface, Wrapper* instance);
+    bool GetDeviceDisplayInterface(retro_device_display_interface* iface, Wrapper* instance);
+    bool SetAccessoryInterface(const retro_accessory_interface* iface, Wrapper* instance);
+    bool GetNfcInterface(retro_nfc_interface* iface);
 };
 }

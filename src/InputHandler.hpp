@@ -71,7 +71,7 @@ public:
     /// a replay can poll keyboard/mouse/sensor state from the abandoned future.
     struct NetplayState
     {
-        std::unordered_map<uint32_t, uint16_t> joypad_buttons;
+        std::unordered_map<uint32_t, uint32_t> joypad_buttons;
         std::unordered_map<uint32_t, int16_t> mouse_x;
         std::unordered_map<uint32_t, int16_t> mouse_y;
         std::unordered_map<uint32_t, uint32_t> mouse_buttons;
@@ -91,8 +91,8 @@ public:
     NetplayState CaptureNetplayState() const;
     void RestoreNetplayState(const NetplayState& state);
 
-    void SetJoypadButtonStates(uint32_t port, uint16_t states);
-    uint16_t GetJoypadButtonStates(uint32_t port);
+    void SetJoypadButtonStates(uint32_t port, uint32_t states);
+    uint32_t GetJoypadButtonStates(uint32_t port);
     /// Bits ORed into every joypad read of `port`, for a button that belongs to a
     /// peripheral rather than to the controller writing the port's mask.
     void SetJoypadExtraButtons(uint32_t port, uint16_t buttons);
@@ -206,7 +206,11 @@ public:
 
 private:
 
-    std::unordered_map<uint32_t, uint16_t> m_joypad_buttons;
+    /// Ids 0-15 are libretro's RetroPad; 16-31 are buttons a core reads past it,
+    /// by RetroXR's own numbering (16 = HOME), and only after
+    /// RETRO_ENVIRONMENT_GET_JOYPAD_ID_COUNT said so (JoypadIdCount.hpp: in
+    /// RetroArch those ids are its own analog binds). The MASK answers the 16.
+    std::unordered_map<uint32_t, uint32_t> m_joypad_buttons;
     // Not in NetplayState: cleared when netplay starts, refused on its ports.
     std::unordered_map<uint32_t, uint16_t> m_joypad_extra;
 
@@ -219,6 +223,10 @@ private:
     std::unordered_map<uint32_t, int16_t> m_mouse_latched_y;
     int64_t m_mouse_latch_frame = -1;
     std::unordered_map<uint32_t, uint32_t> m_mouse_buttons;
+    // Wheel notches waiting (up negative, down positive), and the one the core
+    // sees this frame: a notch is an event, so it lasts exactly one frame.
+    std::unordered_map<uint32_t, int32_t> m_mouse_wheel_pending;
+    std::unordered_map<uint32_t, uint32_t> m_mouse_wheel_latched;
 
     std::array<std::bitset<RETROK_LAST>, 4> m_key_state{};
 

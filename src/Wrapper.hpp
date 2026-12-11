@@ -24,6 +24,9 @@
 #include <set>
 #include <array>
 #include "TransferPakInterface.hpp"
+#include "NfcReader.hpp"
+#include "VideoViews.hpp"
+#include "SaveRegions.hpp"
 #include <deque>
 #include <iterator>
 #include <unordered_map>
@@ -108,15 +111,25 @@ public:
     /// The picture's shape. See VideoHandler::GetGeometry / GetGeometrySerial.
     VideoGeometry GetVideoGeometry() const;
     uint32_t GetVideoGeometrySerial() const;
+    std::vector<VideoView> GetVideoViews() const;
+    /// RETRO_ENVIRONMENT_SET_GEOMETRY: the video handler's shape, and the base
+    /// size recorded with the AV info, so a later SET_SYSTEM_AV_INFO that only
+    /// changes the frame rate is not read as a resize (which rebuilds a hardware
+    /// context, and Cemu closes the title when its context goes).
+    bool SetGeometry(const retro_game_geometry* geometry);
 
     /// Whether the core asked for the controller display interface.
     bool HasControllerScreens() const;
     /// The screen of device `index` on controller `port`, or null until the core
     /// has pushed one. MAIN THREAD: it builds a texture.
     godot::Ref<godot::ImageTexture> GetControllerScreenTexture(int port, int index);
-    /// retro_controller_display_interface.refresh. Any thread.
-    bool StoreControllerScreen(unsigned port, unsigned index, const uint32_t* pixels,
-                               unsigned width, unsigned height);
+    /// The same for any device screen: `location` is a retro_device_display_location
+    /// (0 a controller, 1 a memory card slot). MAIN THREAD.
+    godot::Ref<godot::ImageTexture> GetDeviceScreenTexture(int location, int port, int index);
+    /// retro_device_display_interface.refresh, and the old controller call as
+    /// location CONTROLLER. Any thread.
+    bool StoreDeviceScreen(unsigned location, unsigned port, unsigned index, const uint32_t* pixels,
+                           unsigned width, unsigned height);
     /// Called when the core takes the interface, at every content start.
     void NoteControllerScreensOffered();
     /// Whether the core's sound is heard at all. Used to be a side effect of
@@ -148,7 +161,7 @@ public:
 
     /// Per-port joypad input. Replaces the hardcoded port-0 path in _process for
     /// physical controller objects that know their own port assignment.
-    void SetJoypadState(uint32_t port, uint16_t button_mask, int16_t analog_lx, int16_t analog_ly, int16_t analog_rx, int16_t analog_ry);
+    void SetJoypadState(uint32_t port, uint32_t button_mask, int16_t analog_lx, int16_t analog_ly, int16_t analog_rx, int16_t analog_ry);
     /// Read the frontend's buffered joypad state without consuming it. This is
     /// useful for diagnostics and no-core integration tests; values are
     /// [buttons, left_x, left_y, right_x, right_y].
@@ -387,6 +400,32 @@ public:
     /// has no such block or the region will not fit inside it.
     uint8_t* SramRegionWindow(int index, size_t& out_len);
 
+    // ── Save regions by memory id (SaveRegions.hpp) ─────────────────────────
+    // One file per save MEDIUM, found by the core's own memory id: RetroXR's
+    // N64 forks answer the cartridge's EEPROM / SRAM / FlashRAM, each Controller
+    // Pak and the 64DD disk alone (N64SaveRegions.hpp). Where a core does not
+    // answer the id, `fallback_offset`/`fallback_length` name the same bytes
+    // inside SAVE_RAM (-1 for none). Staged here from any thread, adopted by the
+    // emulation thread at the top of a frame: a pak seated mid-game moves its
+    // file at once, the outgoing one flushed for the last time first.
+    //
+    // A caller using these for a machine must not ALSO give it SetSramPath: the
+    // regions are the same memory, and two files for it means the older wins.
+    void SetSaveRegionPath(unsigned memory_id, const godot::String& path,
+                           int64_t fallback_offset, int64_t fallback_length);
+    /// Netplay: the bytes a region starts from at the next load, instead of
+    /// its file. Never written anywhere unless the region also has a path.
+    void SetSaveRegionData(unsigned memory_id, const godot::PackedByteArray& data);
+    void ClearSaveRegion(unsigned memory_id);
+    void ClearSaveRegions();
+    /// Emu thread: adopt what was staged. `running`: content is loaded.
+    void ApplySaveRegionOps(bool running);
+    /// Emu thread: whether a file (or injected bytes) is bound to this id --
+    /// how RETRO_ENVIRONMENT_GET_N64_SAVE_REGIONS is answered.
+    bool OwnsSaveRegion(unsigned memory_id) const { return m_save_regions.Owns(memory_id); }
+    /// Emu thread: write every region that changed.
+    void FlushSaveRegionsIfDirty(bool final_flush = false) { m_save_regions.FlushAll(final_flush); }
+
     /// The Game Boy cartridge in the Transfer Pak on one controller's port, and
     /// where that cartridge's battery lives. Answered to the core through
     /// RETRO_ENVIRONMENT_GET_TRANSFER_PAK_INTERFACE, which is the only route
@@ -459,6 +498,10 @@ public:
     /// Hand the core a new disc file at image `index` (tray must be open).
     void ReplaceDiskImage(uint32_t index, const godot::String& path);
 
+    /// Put `path` in `unit`'s own image slot (empty: take it out), leaving the
+    /// image the machine booted from where it is.
+    void AttachUnitImage(const godot::String& unit, const godot::String& path);
+
     /// Netplay: schedule a disc op to apply deterministically right before
     /// running confirmed `frame`. op 0 = eject (open tray),
     /// op 1 = replace at `index` with `path` then close the tray.
@@ -476,6 +519,41 @@ public:
     /// schedule down when a session stops.
     void ScheduleLinkOp(int64_t frame, int32_t op,
                         const std::vector<std::pair<Wrapper*, unsigned>>& group);
+
+    // NFC reader (NfcInterface.hpp, RetroArch#19754): the frontend IS the
+    // reader a core like Cemu or a 3DS core reads amiibo from. The tag is set
+    // and cleared here, on the main thread; the core polls m_nfc_reader from
+    // its own through the GET_NFC_INTERFACE trampolines, which also emit
+    // nfc_scanning(scanning) as the core starts and stops and
+    // nfc_tag_written(path) after a save reached the dump on disk.
+
+    /// Put the amiibo dump at `path` on this machine's reader. False when it
+    /// cannot be read or is too small to be a tag.
+    bool SetNfcTag(const godot::String& path);
+
+    /// Take the tag off the reader.
+    void ClearNfcTag();
+
+    NfcReader m_nfc_reader;
+
+    // Accessory media (AccessoryInterface.hpp): media that is not NFC, a
+    // strip through an e-Reader. All three enqueue emu-thread commands. The
+    // readers come back via accessory_readers_changed(readers), which the core
+    // also sets off whenever it publishes them; an insert or a removal answers
+    // accessory_media_done(reader, inserted, ok), then the readers again.
+
+    /// Ask for the core's readers, each with whether a medium is on it.
+    void RequestAccessoryReaders();
+
+    /// Put the file at `path` on reader `reader`.
+    void InsertAccessoryMedia(uint32_t reader, const godot::String& path);
+
+    /// Take whatever is on reader `reader` off it.
+    void RemoveAccessoryMedia(uint32_t reader);
+
+    // Emulation-thread internals (accessory media).
+    void EmitAccessoryReaders();
+    void AnswerAccessoryMediaDone(uint32_t reader, bool inserted, bool ok);
 
     // Emulation-thread internals (disk control).
     void EmitDiskInfo();
@@ -995,6 +1073,20 @@ public:
     std::array<bool, RETRO_TRANSFER_PAK_PORTS> m_sram_region_has_pending{};
     std::atomic<bool> m_sram_region_dirty{false};
 
+    // Save regions by memory id. The set is emulation-thread-only; the ops are
+    // staged under the mutex, in the order they were asked for.
+    struct SaveRegionOp
+    {
+        enum Kind { BIND, DATA, UNBIND, CLEAR } kind = BIND;
+        SaveRegionBinding binding;
+    };
+    SaveRegionSet m_save_regions;
+    bool m_save_regions_wired = false;
+    std::mutex m_save_region_mutex;
+    std::vector<SaveRegionOp> m_save_region_ops;
+    std::atomic<bool> m_save_region_dirty{false};
+    void WireSaveRegions();
+
     // Transfer Pak media, per port. Written from the main thread, read from the
     // emulation thread by the interface trampolines, so the table is guarded and
     // the returned strings are copied into views the emu thread alone owns.
@@ -1009,7 +1101,9 @@ public:
 
     std::string m_root_directory;
     std::string m_temp_directory;
-    std::string m_username = "DefaultUser";
+    // GetUsername() as it stood when this run was started; GET_USERNAME hands
+    // the core this string's buffer, so it must not change mid-run.
+    std::string m_username = "Player";
     retro_log_level m_log_level = RETRO_LOG_WARN;
 
     std::string m_game_path;
@@ -1067,6 +1161,18 @@ public:
     /// emulation thread up, exactly like SetPreferredHwRender.
     static void SetNoContentPassesNull(bool passes_null);
     static bool GetNoContentPassesNull();
+
+    /// What GET_USERNAME answers: the player's name, which a core may show or
+    /// send (PPSSPP's PSP nickname, melonDS's firmware name, netplay). Written
+    /// from GDScript; each run takes its own copy as it starts (m_username), so
+    /// the pointer the core is handed stays valid for the whole run.
+    static void SetUsername(const std::string& username);
+    static std::string GetUsername();
+
+    /// What GET_LANGUAGE answers, a retro_language. Read whenever a core asks,
+    /// by a run or by PeekCoreOptions; out-of-range values read as English.
+    static void SetLanguage(unsigned language);
+    static unsigned GetLanguage();
 
     uint64_t m_libretro_node_id = 0;
 

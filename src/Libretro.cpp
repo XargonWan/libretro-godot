@@ -1,4 +1,5 @@
 #include "Libretro.hpp"
+#include "Utf8Path.hpp"
 
 #include "LinkCoordinator.hpp"
 #include "Wrapper.hpp"
@@ -7,6 +8,9 @@
 #include "RetroAchievements.hpp"
 #include "MicrophoneLevel.hpp"
 #include "DynLib.hpp"
+#include "VideoViews.hpp"
+
+#include <godot_cpp/variant/rect2.hpp>
 
 #include <cstdio>
 #include <filesystem>
@@ -108,6 +112,28 @@ Dictionary Libretro::GetVideoGeometry() const
     return d;
 }
 
+Array Libretro::GetVideoViews() const
+{
+    Array out;
+    if (!m_wrapper)
+        return out;
+    const VideoGeometry g = m_wrapper->GetVideoGeometry();
+    if (g.frame_width == 0 || g.frame_height == 0)
+        return out;
+    const float fw = static_cast<float>(g.frame_width);
+    const float fh = static_cast<float>(g.frame_height);
+    for (const VideoView& v : m_wrapper->GetVideoViews())
+    {
+        Dictionary d;
+        d["rect"] = Rect2(v.x / fw, v.y / fh, v.width / fw, v.height / fh);
+        d["screen"] = static_cast<int64_t>(v.screen);
+        d["eye"] = static_cast<int64_t>(v.eye);
+        d["aspect"] = VideoViewAspect(v);
+        out.push_back(d);
+    }
+    return out;
+}
+
 int64_t Libretro::GetVideoGeometrySerial() const
 {
     return m_wrapper ? static_cast<int64_t>(m_wrapper->GetVideoGeometrySerial()) : 0;
@@ -121,6 +147,11 @@ bool Libretro::HasControllerScreens() const
 Ref<ImageTexture> Libretro::GetControllerScreenTexture(int port, int index)
 {
     return m_wrapper ? m_wrapper->GetControllerScreenTexture(port, index) : Ref<ImageTexture>();
+}
+
+Ref<ImageTexture> Libretro::GetDeviceScreenTexture(int location, int port, int index)
+{
+    return m_wrapper ? m_wrapper->GetDeviceScreenTexture(location, port, index) : Ref<ImageTexture>();
 }
 
 Ref<Image> Libretro::GetVideoImage() const
@@ -149,6 +180,16 @@ void Libretro::SetNoContentPassesNull(bool passes_null)
     Wrapper::SetNoContentPassesNull(passes_null);
 }
 
+void Libretro::SetUsername(const godot::String& username)
+{
+    Wrapper::SetUsername(username.utf8().get_data());
+}
+
+void Libretro::SetLanguage(int language)
+{
+    Wrapper::SetLanguage(language < 0 ? 0u : static_cast<unsigned>(language));
+}
+
 void Libretro::SetPreferredHwRender(int context_type)
 {
     VideoHandler::SetPreferredHwRender(static_cast<retro_hw_context_type>(context_type));
@@ -165,7 +206,45 @@ int Libretro::GetControllerAudioVoiceId(int port, int index)
 {
     if (!m_wrapper || !m_wrapper->m_audio_handler || port < 0 || index < 0)
         return -1;
-    return m_wrapper->m_audio_handler->GetControllerVoiceId(static_cast<unsigned>(port), static_cast<unsigned>(index));
+    return m_wrapper->m_audio_handler->GetControllerVoiceId(0u, static_cast<unsigned>(port), static_cast<unsigned>(index));
+}
+
+int Libretro::GetDeviceAudioVoiceId(int location, int port, int index)
+{
+    if (!m_wrapper || !m_wrapper->m_audio_handler || location < 0 || port < 0 || index < 0)
+        return -1;
+    return m_wrapper->m_audio_handler->GetControllerVoiceId(static_cast<unsigned>(location),
+        static_cast<unsigned>(port), static_cast<unsigned>(index));
+}
+
+void Libretro::SetControllerAudioStereo(int port, int index, bool stereo)
+{
+    if (!m_wrapper || !m_wrapper->m_audio_handler || port < 0 || index < 0)
+        return;
+    m_wrapper->m_audio_handler->SetControllerStereo(0u, static_cast<unsigned>(port), static_cast<unsigned>(index), stereo);
+}
+
+void Libretro::SetDeviceAudioPlayer(int location, int port, int index, AudioStreamPlayer3D* player)
+{
+    if (!m_wrapper || !m_wrapper->m_audio_handler || location < 0 || port < 0 || index < 0)
+        return;
+    m_wrapper->m_audio_handler->SetControllerPlayer(static_cast<unsigned>(location),
+        static_cast<unsigned>(port), static_cast<unsigned>(index), player);
+}
+
+bool Libretro::IsDeviceAudioOnPlayer(int location, int port, int index)
+{
+    if (!m_wrapper || !m_wrapper->m_audio_handler || location < 0 || port < 0 || index < 0)
+        return false;
+    return m_wrapper->m_audio_handler->IsControllerOnPlayer(static_cast<unsigned>(location),
+        static_cast<unsigned>(port), static_cast<unsigned>(index));
+}
+
+int Libretro::GetControllerAudioRightVoiceId(int port, int index)
+{
+    if (!m_wrapper || !m_wrapper->m_audio_handler || port < 0 || index < 0)
+        return -1;
+    return m_wrapper->m_audio_handler->GetControllerRightVoiceId(0u, static_cast<unsigned>(port), static_cast<unsigned>(index));
 }
 
 bool Libretro::IsAudioReady() const
@@ -237,7 +316,7 @@ void Libretro::SetJoypadState(int port, int button_mask, int analog_lx, int anal
 {
     m_wrapper->SetJoypadState(
         static_cast<uint32_t>(port),
-        static_cast<uint16_t>(button_mask),
+        static_cast<uint32_t>(button_mask),
         static_cast<int16_t>(analog_lx),
         static_cast<int16_t>(analog_ly),
         static_cast<int16_t>(analog_rx),
@@ -448,6 +527,31 @@ void Libretro::ClearSramRegion(int index)
 }
 
 
+void Libretro::SetSaveRegionPath(int64_t memory_id, const godot::String& path,
+                                 int64_t fallback_offset, int64_t fallback_length)
+{
+    m_wrapper->SetSaveRegionPath(static_cast<unsigned>(memory_id), path, fallback_offset, fallback_length);
+}
+
+
+void Libretro::SetSaveRegionData(int64_t memory_id, const godot::PackedByteArray& data)
+{
+    m_wrapper->SetSaveRegionData(static_cast<unsigned>(memory_id), data);
+}
+
+
+void Libretro::ClearSaveRegion(int64_t memory_id)
+{
+    m_wrapper->ClearSaveRegion(static_cast<unsigned>(memory_id));
+}
+
+
+void Libretro::ClearSaveRegions()
+{
+    m_wrapper->ClearSaveRegions();
+}
+
+
 void Libretro::SetTransferPak(int port, const godot::String& rom_path, const godot::String& ram_path)
 {
     m_wrapper->SetTransferPak(port, rom_path, ram_path);
@@ -509,6 +613,41 @@ void Libretro::SetDiskEjectState(bool ejected)
 void Libretro::ReplaceDiskImage(int64_t index, const godot::String& path)
 {
     m_wrapper->ReplaceDiskImage(static_cast<uint32_t>(index < 0 ? 0 : index), path);
+}
+
+void Libretro::AttachUnitImage(const godot::String& unit, const godot::String& path)
+{
+    m_wrapper->AttachUnitImage(unit, path);
+}
+
+bool Libretro::SetNfcTag(const godot::String& path)
+{
+    return m_wrapper->SetNfcTag(path);
+}
+
+void Libretro::ClearNfcTag()
+{
+    m_wrapper->ClearNfcTag();
+}
+
+bool Libretro::IsNfcScanning() const
+{
+    return m_wrapper->m_nfc_reader.Scanning();
+}
+
+void Libretro::RequestAccessoryReaders()
+{
+    m_wrapper->RequestAccessoryReaders();
+}
+
+void Libretro::InsertAccessoryMedia(int64_t reader, const godot::String& path)
+{
+    m_wrapper->InsertAccessoryMedia(static_cast<uint32_t>(reader < 0 ? UINT32_MAX : reader), path);
+}
+
+void Libretro::RemoveAccessoryMedia(int64_t reader)
+{
+    m_wrapper->RemoveAccessoryMedia(static_cast<uint32_t>(reader < 0 ? UINT32_MAX : reader));
 }
 
 void Libretro::ScheduleDiscOp(int64_t frame, int64_t op, int64_t index, const godot::String& path)
@@ -591,11 +730,15 @@ Dictionary Libretro::GetPacingStats()
 
 void Libretro::SetVideoTransferProfiling(bool enabled)
 {
+    if (!m_wrapper || !m_wrapper->m_video_handler)
+        return;
     m_wrapper->m_video_handler->SetTransferProfiling(enabled);
 }
 
 Dictionary Libretro::GetVideoTransferStats() const
 {
+    if (!m_wrapper || !m_wrapper->m_video_handler)
+        return Dictionary();
     return m_wrapper->m_video_handler->GetTransferStats();
 }
 
@@ -691,7 +834,7 @@ bool Libretro::CoreHasExport(const String& root_directory, const String& core_na
 {
     const std::string core_path = Wrapper::ResolveCorePath(
         std::string(root_directory.utf8().get_data()), std::string(core_name.utf8().get_data()));
-    if (!std::filesystem::is_regular_file(core_path))
+    if (!std::filesystem::is_regular_file(Xenu::PathFromUtf8(core_path)))
         return false;
     void* handle = Xenu::DynLib_Open(core_path.c_str());
     if (!handle)
@@ -739,17 +882,17 @@ Dictionary Libretro::PeekCoreOptions(const String& root_directory, const String&
     // so a core that decides what to publish from what it finds in them decides it
     // here the way it will decide it at launch.
     Xenu::PeekDirectories directories;
-    directories.system_directory      = std::filesystem::path(root).append("system").append(core).string();
-    directories.save_directory        = std::filesystem::path(root).append("save").append(core).string();
-    directories.core_assets_directory = std::filesystem::path(root).append("core_assets").append(core).string();
+    directories.system_directory      = Xenu::PathToUtf8(Xenu::PathFromUtf8(root) / "system" / Xenu::PathFromUtf8(core));
+    directories.save_directory        = Xenu::PathToUtf8(Xenu::PathFromUtf8(root) / "save" / Xenu::PathFromUtf8(core));
+    directories.core_assets_directory = Xenu::PathToUtf8(Xenu::PathFromUtf8(root) / "core_assets" / Xenu::PathFromUtf8(core));
 
     // Qualified: the member function name would otherwise hide the free one.
     OptionsHandler options;
     const std::filesystem::path options_path =
-        std::filesystem::path(root) / "core_options" / (core + ".opt");
+        Xenu::PathFromUtf8(root) / "core_options" / Xenu::PathFromUtf8(core + ".opt");
     // Peeking may read this core's saved choices, but merely opening the menu
     // must not create a defaults file or touch another running instance.
-    options.SetPersistencePath(options_path.string(), false);
+    options.SetPersistencePath(Xenu::PathToUtf8(options_path), false);
     if (!Xenu::PeekCoreOptions(core_path, directories, options))
         return result;
 
@@ -823,8 +966,10 @@ void Libretro::_bind_methods()
     ClassDB::bind_method(D_METHOD("GetVideoTexture"), &Libretro::GetVideoTexture);
     ClassDB::bind_method(D_METHOD("GetVideoGeometry"), &Libretro::GetVideoGeometry);
     ClassDB::bind_method(D_METHOD("GetVideoGeometrySerial"), &Libretro::GetVideoGeometrySerial);
+    ClassDB::bind_method(D_METHOD("GetVideoViews"), &Libretro::GetVideoViews);
     ClassDB::bind_method(D_METHOD("HasControllerScreens"), &Libretro::HasControllerScreens);
     ClassDB::bind_method(D_METHOD("GetControllerScreenTexture", "port", "index"), &Libretro::GetControllerScreenTexture, DEFVAL(0));
+    ClassDB::bind_method(D_METHOD("GetDeviceScreenTexture", "location", "port", "index"), &Libretro::GetDeviceScreenTexture, DEFVAL(0));
     ClassDB::bind_method(D_METHOD("GetVideoImage"), &Libretro::GetVideoImage);
     ClassDB::bind_method(D_METHOD("SetAudioPlaying", "playing"), &Libretro::SetAudioPlaying);
     ClassDB::bind_method(D_METHOD("SetCoreOption", "key", "value"), &Libretro::SetCoreOption);
@@ -832,10 +977,17 @@ void Libretro::_bind_methods()
     ClassDB::bind_method(D_METHOD("SetInputEnabled", "enabled"), &Libretro::SetInputEnabled);
     ClassDB::bind_static_method("Libretro", D_METHOD("SetPreferredHwRender", "context_type"), &Libretro::SetPreferredHwRender);
     ClassDB::bind_static_method("Libretro", D_METHOD("SetNoContentPassesNull", "passes_null"), &Libretro::SetNoContentPassesNull);
+    ClassDB::bind_static_method("Libretro", D_METHOD("SetUsername", "username"), &Libretro::SetUsername);
+    ClassDB::bind_static_method("Libretro", D_METHOD("SetLanguage", "language"), &Libretro::SetLanguage);
     ClassDB::bind_method(D_METHOD("GetControllerInfo"), &Libretro::GetControllerInfo);
     ClassDB::bind_method(D_METHOD("GetInputDescriptors"), &Libretro::GetInputDescriptors);
     ClassDB::bind_method(D_METHOD("GetAudioVoiceIds"), &Libretro::GetAudioVoiceIds);
     ClassDB::bind_method(D_METHOD("GetControllerAudioVoiceId", "port", "index"), &Libretro::GetControllerAudioVoiceId, DEFVAL(0));
+    ClassDB::bind_method(D_METHOD("GetDeviceAudioVoiceId", "location", "port", "index"), &Libretro::GetDeviceAudioVoiceId, DEFVAL(0));
+    ClassDB::bind_method(D_METHOD("SetControllerAudioStereo", "port", "index", "stereo"), &Libretro::SetControllerAudioStereo);
+    ClassDB::bind_method(D_METHOD("GetControllerAudioRightVoiceId", "port", "index"), &Libretro::GetControllerAudioRightVoiceId, DEFVAL(0));
+    ClassDB::bind_method(D_METHOD("SetDeviceAudioPlayer", "location", "port", "index", "player"), &Libretro::SetDeviceAudioPlayer);
+    ClassDB::bind_method(D_METHOD("IsDeviceAudioOnPlayer", "location", "port", "index"), &Libretro::IsDeviceAudioOnPlayer);
     ClassDB::bind_method(D_METHOD("IsAudioReady"), &Libretro::IsAudioReady);
     ClassDB::bind_method(D_METHOD("SetAudioChannelMode", "mode"), &Libretro::SetAudioChannelMode);
     ClassDB::bind_method(D_METHOD("SetSurroundEnabled", "on"), &Libretro::SetSurroundEnabled);
@@ -907,6 +1059,10 @@ void Libretro::_bind_methods()
         "SRAM_B_PCSX_MEMCARD2", Wrapper::SRAM_B_PCSX_MEMCARD2);
     ClassDB::bind_method(D_METHOD("SetSramRegionPath", "index", "path", "offset", "length"), &Libretro::SetSramRegionPath);
     ClassDB::bind_method(D_METHOD("ClearSramRegion", "index"), &Libretro::ClearSramRegion);
+    ClassDB::bind_method(D_METHOD("SetSaveRegionPath", "memory_id", "path", "fallback_offset", "fallback_length"), &Libretro::SetSaveRegionPath);
+    ClassDB::bind_method(D_METHOD("SetSaveRegionData", "memory_id", "data"), &Libretro::SetSaveRegionData);
+    ClassDB::bind_method(D_METHOD("ClearSaveRegion", "memory_id"), &Libretro::ClearSaveRegion);
+    ClassDB::bind_method(D_METHOD("ClearSaveRegions"), &Libretro::ClearSaveRegions);
     ClassDB::bind_method(D_METHOD("SetTransferPak", "port", "rom_path", "ram_path"), &Libretro::SetTransferPak);
     ClassDB::bind_method(D_METHOD("SetTransferPakClock", "port", "rtc_path"), &Libretro::SetTransferPakClock);
     ClassDB::bind_method(D_METHOD("ClearTransferPak", "port"), &Libretro::ClearTransferPak);
@@ -918,6 +1074,13 @@ void Libretro::_bind_methods()
     ClassDB::bind_method(D_METHOD("RequestDiskInfo"), &Libretro::RequestDiskInfo);
     ClassDB::bind_method(D_METHOD("SetDiskEjectState", "ejected"), &Libretro::SetDiskEjectState);
     ClassDB::bind_method(D_METHOD("ReplaceDiskImage", "index", "path"), &Libretro::ReplaceDiskImage);
+    ClassDB::bind_method(D_METHOD("AttachUnitImage", "unit", "path"), &Libretro::AttachUnitImage);
+    ClassDB::bind_method(D_METHOD("SetNfcTag", "path"), &Libretro::SetNfcTag);
+    ClassDB::bind_method(D_METHOD("ClearNfcTag"), &Libretro::ClearNfcTag);
+    ClassDB::bind_method(D_METHOD("IsNfcScanning"), &Libretro::IsNfcScanning);
+    ClassDB::bind_method(D_METHOD("RequestAccessoryReaders"), &Libretro::RequestAccessoryReaders);
+    ClassDB::bind_method(D_METHOD("InsertAccessoryMedia", "reader", "path"), &Libretro::InsertAccessoryMedia);
+    ClassDB::bind_method(D_METHOD("RemoveAccessoryMedia", "reader"), &Libretro::RemoveAccessoryMedia);
     ClassDB::bind_method(D_METHOD("ScheduleDiscOp", "frame", "op", "index", "path"), &Libretro::ScheduleDiscOp);
     ClassDB::bind_method(D_METHOD("ScheduleLinkOp", "frame", "op", "others", "ports"), &Libretro::ScheduleLinkOp);
     ClassDB::bind_method(D_METHOD("RaClaimSession", "console_id"), &Libretro::RaClaimSession);
@@ -932,6 +1095,14 @@ void Libretro::_bind_methods()
         PropertyInfo(Variant::INT, "count"),
         PropertyInfo(Variant::INT, "current_index"),
         PropertyInfo(Variant::BOOL, "ejected")));
+    ADD_SIGNAL(MethodInfo("nfc_scanning", PropertyInfo(Variant::BOOL, "scanning")));
+    ADD_SIGNAL(MethodInfo("nfc_tag_written", PropertyInfo(Variant::STRING, "path")));
+    ADD_SIGNAL(MethodInfo("accessory_readers_changed",
+        PropertyInfo(Variant::ARRAY, "readers")));
+    ADD_SIGNAL(MethodInfo("accessory_media_done",
+        PropertyInfo(Variant::INT, "reader"),
+        PropertyInfo(Variant::BOOL, "inserted"),
+        PropertyInfo(Variant::BOOL, "ok")));
     ADD_SIGNAL(MethodInfo("netplay_crc",
         PropertyInfo(Variant::INT, "frame"),
         PropertyInfo(Variant::INT, "crc")));

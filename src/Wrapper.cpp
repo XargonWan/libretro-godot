@@ -1,4 +1,5 @@
 #include "Wrapper.hpp"
+#include "Utf8Path.hpp"
 
 #include "RetroAchievements.hpp"
 
@@ -59,7 +60,7 @@ Wrapper* CurrentThreadWrapper()
 // error names that file.
 std::string Wrapper::ResolveCorePath(const std::string& root_directory, const std::string& core_name)
 {
-    const std::filesystem::path cores_dir = std::filesystem::path(root_directory).append("cores");
+    const std::filesystem::path cores_dir = Xenu::PathFromUtf8(root_directory) / "cores";
 
     static const char* const suffixes[] = {
 #ifdef __ANDROID__
@@ -75,11 +76,11 @@ std::string Wrapper::ResolveCorePath(const std::string& root_directory, const st
 
     for (const char* suffix : suffixes)
     {
-        std::filesystem::path candidate = cores_dir / (core_name + suffix);
+        std::filesystem::path candidate = cores_dir / Xenu::PathFromUtf8(core_name + suffix);
         if (std::filesystem::is_regular_file(candidate))
-            return candidate.string();
+            return Xenu::PathToUtf8(candidate);
     }
-    return (cores_dir / (core_name + suffixes[0])).string();
+    return Xenu::PathToUtf8(cores_dir / Xenu::PathFromUtf8(core_name + suffixes[0]));
 }
 
 void Wrapper::StartContent(const std::string& root_directory, const std::string& core_name, const std::string& game_path)
@@ -98,6 +99,7 @@ void Wrapper::StartSubsystemContent(const std::string& root_directory, const std
     StopEmulationThread();
 
     m_no_content_passes_null = GetNoContentPassesNull();
+    m_username = GetUsername();
 
     m_microphone_handler->ReleaseAll();
     m_microphone_handler->SetSuspended(false);
@@ -126,9 +128,9 @@ void Wrapper::StartSubsystemContent(const std::string& root_directory, const std
     }
     owner->add_child(audio_stream_player);
 
-    std::filesystem::path core_path = ResolveCorePath(root_directory, core_name);
+    const std::string core_path = ResolveCorePath(root_directory, core_name);
 
-    m_core = std::make_unique<Core>(core_path.string());
+    m_core = std::make_unique<Core>(core_path);
     m_trampolines = std::make_unique<CallbackTrampolines>(this);
     m_environment_handler = std::make_unique<EnvironmentHandler>();
     m_video_handler = std::make_unique<VideoHandler>();
@@ -145,7 +147,7 @@ void Wrapper::StartSubsystemContent(const std::string& root_directory, const std
     m_video_handler->Init();
 
     m_root_directory = root_directory;
-    m_temp_directory = std::filesystem::path(root_directory).append("temp").string();
+    m_temp_directory = Xenu::PathToUtf8(Xenu::PathFromUtf8(root_directory) / "temp");
     m_game_path = game_path;
     // Set before the emulation thread is constructed, like everything else here:
     // the std::thread constructor is the synchronisation edge, and these are read
@@ -157,15 +159,15 @@ void Wrapper::StartSubsystemContent(const std::string& root_directory, const std
     m_memory_descriptors.clear();
     m_memory_addrspaces.clear();
     m_supports_achievements = true;
-    std::string system_directory = std::filesystem::path(root_directory).append("system").append(core_name).string();
-    std::string save_directory = std::filesystem::path(root_directory).append("save").append(core_name).string();
-    std::string core_assets_directory = std::filesystem::path(root_directory).append("core_assets").append(core_name).string();
+    std::string system_directory = Xenu::PathToUtf8(Xenu::PathFromUtf8(root_directory) / "system" / Xenu::PathFromUtf8(core_name));
+    std::string save_directory = Xenu::PathToUtf8(Xenu::PathFromUtf8(root_directory) / "save" / Xenu::PathFromUtf8(core_name));
+    std::string core_assets_directory = Xenu::PathToUtf8(Xenu::PathFromUtf8(root_directory) / "core_assets" / Xenu::PathFromUtf8(core_name));
     m_environment_handler->SetDirectories(system_directory, save_directory, core_assets_directory);
 
-    if (!std::filesystem::is_directory(m_temp_directory))
+    if (!std::filesystem::is_directory(Xenu::PathFromUtf8(m_temp_directory)))
     {
         std::error_code ec;
-        std::filesystem::create_directories(m_temp_directory, ec);
+        std::filesystem::create_directories(Xenu::PathFromUtf8(m_temp_directory), ec);
         if (ec)
         {
             LogError("Failed to create temp directory: " + m_temp_directory + " - " + ec.message());
@@ -278,6 +280,38 @@ bool Wrapper::GetNoContentPassesNull()
     return g_no_content_passes_null.load(std::memory_order_relaxed);
 }
 
+namespace
+{
+// The player's name and language, written from GDScript, read as a run starts
+// (the name) or whenever a core asks (the language).
+std::mutex g_username_mutex;
+std::string g_username = "Player";
+std::atomic<unsigned> g_language{ RETRO_LANGUAGE_ENGLISH };
+}
+
+void Wrapper::SetUsername(const std::string& username)
+{
+    std::lock_guard lock(g_username_mutex);
+    g_username = username.empty() ? std::string("Player") : username;
+}
+
+std::string Wrapper::GetUsername()
+{
+    std::lock_guard lock(g_username_mutex);
+    return g_username;
+}
+
+void Wrapper::SetLanguage(unsigned language)
+{
+    g_language.store(language < RETRO_LANGUAGE_LAST ? language : RETRO_LANGUAGE_ENGLISH,
+                     std::memory_order_relaxed);
+}
+
+unsigned Wrapper::GetLanguage()
+{
+    return g_language.load(std::memory_order_relaxed);
+}
+
 Ref<ImageTexture> Wrapper::GetVideoTexture() const
 {
     return m_video_handler ? m_video_handler->GetTexture() : Ref<ImageTexture>();
@@ -291,6 +325,26 @@ Ref<Image> Wrapper::GetVideoImage() const
 VideoGeometry Wrapper::GetVideoGeometry() const
 {
     return m_video_handler ? m_video_handler->GetGeometry() : VideoGeometry{};
+}
+
+bool Wrapper::SetGeometry(const retro_game_geometry* geometry)
+{
+    if (!geometry)
+        return true;
+    if (geometry->base_width != m_system_av_info.geometry.base_width ||
+        geometry->base_height != m_system_av_info.geometry.base_height)
+        Log("SET_GEOMETRY: base " + std::to_string(m_system_av_info.geometry.base_width) + "x" +
+            std::to_string(m_system_av_info.geometry.base_height) + " -> " +
+            std::to_string(geometry->base_width) + "x" + std::to_string(geometry->base_height));
+    m_system_av_info.geometry.base_width = geometry->base_width;
+    m_system_av_info.geometry.base_height = geometry->base_height;
+    m_system_av_info.geometry.aspect_ratio = geometry->aspect_ratio;
+    return m_video_handler ? m_video_handler->SetGeometry(geometry) : true;
+}
+
+std::vector<VideoView> Wrapper::GetVideoViews() const
+{
+    return m_video_handler ? m_video_handler->GetVideoViews() : std::vector<VideoView>{};
 }
 
 uint32_t Wrapper::GetVideoGeometrySerial() const
@@ -316,12 +370,19 @@ void Wrapper::NoteControllerScreensOffered()
     m_controller_screens_offered.store(true, std::memory_order_relaxed);
 }
 
-bool Wrapper::StoreControllerScreen(unsigned port, unsigned index, const uint32_t* pixels,
-                                    unsigned width, unsigned height)
+// One key per screen: the location in the top 16 bits, then the port, then the index.
+static uint64_t DeviceScreenKey(unsigned location, unsigned port, unsigned index)
+{
+    return (static_cast<uint64_t>(location & 0xffffu) << 48)
+        | (static_cast<uint64_t>(port & 0xffffu) << 32) | index;
+}
+
+bool Wrapper::StoreDeviceScreen(unsigned location, unsigned port, unsigned index, const uint32_t* pixels,
+                                unsigned width, unsigned height)
 {
     if (!pixels || width == 0 || height == 0 || width > 4096 || height > 4096)
         return false;
-    const uint64_t key = (static_cast<uint64_t>(port) << 32) | index;
+    const uint64_t key = DeviceScreenKey(location, port, index);
     std::lock_guard<std::mutex> lock(m_controller_screen_mutex);
     ControllerScreen& screen = m_controller_screens[key];
     screen.width = width;
@@ -333,9 +394,15 @@ bool Wrapper::StoreControllerScreen(unsigned port, unsigned index, const uint32_
 
 Ref<ImageTexture> Wrapper::GetControllerScreenTexture(int port, int index)
 {
-    if (port < 0 || index < 0)
+    return GetDeviceScreenTexture(RETRO_DEVICE_DISPLAY_CONTROLLER, port, index);
+}
+
+Ref<ImageTexture> Wrapper::GetDeviceScreenTexture(int location, int port, int index)
+{
+    if (location < 0 || port < 0 || index < 0)
         return Ref<ImageTexture>();
-    const uint64_t key = (static_cast<uint64_t>(port) << 32) | static_cast<uint32_t>(index);
+    const uint64_t key = DeviceScreenKey(static_cast<unsigned>(location), static_cast<unsigned>(port),
+        static_cast<unsigned>(index));
 
     PackedByteArray bytes;
     unsigned width = 0;
